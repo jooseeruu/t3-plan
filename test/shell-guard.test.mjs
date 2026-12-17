@@ -138,3 +138,54 @@ test("evaluateShellCommand blocks mutating commands and out-of-plan writes", () 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("Layer 1 inspects commands passed through t3-plan's own sandbox launcher", () => {
+  const opts = { cwd: "/tmp/repo", allowedWriteDir: "/tmp/plans" };
+  const blocked = [
+    "node /x/scripts/plan-sandbox-exec.mjs --plan-dir /x -c 'git push'",
+    "'/usr/bin/node' '/x/scripts/plan-sandbox-exec.mjs' --plan-dir '/p' --shell '/bin/bash' -c 'npm install'",
+    "/x/plan-sandbox-exec.mjs --plan-dir -c --shell /bin/sh -c 'rm -rf a'",
+    "node --no-warnings /x/plan-sandbox-exec.mjs --opencode-shim -- +o nomatch -c 'gh pr create'",
+    "plan-sandbox-exec -c 'echo x > /tmp/repo/file'",
+  ];
+  for (const command of blocked) {
+    assert.equal(evaluateShellCommand(command, opts).blocked, true, `expected blocked: ${command}`);
+  }
+  assert.equal(
+    evaluateShellCommand("'/usr/bin/node' '/x/plan-sandbox-exec.mjs' --plan-dir '/p' --shell '/bin/bash' -c 'git status'", opts).blocked,
+    false,
+  );
+  assert.equal(evaluateShellCommand("node app.js -c 'rm -rf x'", opts).blocked, false, "unrelated node scripts are not misread");
+});
+
+test("isAutoApprovableReadOnly: conservative read-only subset confined to the workspace", async () => {
+  const { isAutoApprovableReadOnly } = await import("../shared/shell-guard.mjs");
+  const opts = { cwd: "/home/u/repo", readDirs: ["/home/u/.claude/plans"] };
+  const yes = [
+    "ls", "ls -la src", "git status", "git log --oneline -5", "git diff HEAD~1 -- src/a.ts",
+    'rg -n "foo bar" src', "cat README.md | head -20", 'find . -name "*.ts" -type f', "wc -l src/*.ts 2>/dev/null",
+    "git --no-pager log | head", "grep -rn TODO . && echo done", "pwd; ls", "jq .name package.json",
+    "sort data.txt | uniq -c", "cat /home/u/repo/a.txt", "cat /home/u/.claude/plans/p.md", "git log -p --stat",
+  ];
+  const no = [
+    "ls /etc", "cat ~/.ssh/id_rsa", "cat ../secret", "./build.sh", "make", "git push", "git -c core.pager=sh log",
+    "git -C /tmp status", "git diff --output=x", "git grep -O foo", "git grep -iO foo", "git branch -D x", "git help log",
+    "find . -exec rm {} ;", "find . -delete", "find . -fprint out", "sort -o out.txt in", "sort -uo out in", "uniq a b",
+    "tree -o out", "tree -ao out", "rg --pre ./x foo", "date -s now", "file -C x", "echo $HOME", "cat $(ls)", "ls > out.txt",
+    "ls &", "FOO=1 ls", "awk 1 a", "node -e 1", "npm test", "bash -c ls", "ls\nrm x", "cat <a", "curl x",
+    "ls (x)", "echo \\x", "", "   ", "ls --color=/etc/x",
+  ];
+  for (const c of yes) assert.equal(isAutoApprovableReadOnly(c, opts), true, `expected auto-approvable: ${c}`);
+  for (const c of no) assert.equal(isAutoApprovableReadOnly(c, opts), false, `expected NOT auto-approvable: ${JSON.stringify(c)}`);
+
+  // sed only in its pure line-range print form.
+  for (const c of ["sed -n 10,50p src/a.ts", "sed -n '10,50p' a b", "sed -n 1p"]) assert.equal(isAutoApprovableReadOnly(c, opts), true, c);
+  for (const c of ["sed -n 1w out a", "sed 1p a", "sed -n -e 1p a", "sed -i 1d a", "sed -n 1e a", "sed -n '1,$p' a"]) {
+    assert.equal(isAutoApprovableReadOnly(c, opts), false, c);
+  }
+
+  // restrictPaths:false — paths no longer matter, write/exec capability still does.
+  const anyPath = { cwd: "/home/u/repo", restrictPaths: false };
+  for (const c of ["ls /etc", "cat ~/.bashrc", "cat ../x", "git log -- /other"]) assert.equal(isAutoApprovableReadOnly(c, anyPath), true, c);
+  for (const c of ["sort -o out in", "git -C /tmp status", "./x.sh", "ls > out"]) assert.equal(isAutoApprovableReadOnly(c, anyPath), false, c);
+});

@@ -7,15 +7,27 @@ const PLAN_AGENT = "plan";
 const DEFAULT_BUILD_AGENT = "build";
 const STORAGE_PREFIX = "t3-plan:session:";
 const MAX_ANCESTOR_DEPTH = 5;
+// A plan session stays "routable" for this long after its last tool call.
+// Safe to expire: every shell spawn of a session is preceded by an
+// execute.before of that same session, which refreshes the entry.
+const PLAN_SESSION_TTL_MS = 15 * 60 * 1000;
+const STRICT_PROBE_TTL_MS = 60 * 1000;
 
 export function getDefaultOpenCodePlanDir() {
   return path.join(os.homedir(), ".opencode", "plan");
 }
 
-async function loadSharedGuard() {
-  const realFile = fs.realpathSync(fileURLToPath(import.meta.url));
-  const guardPath = path.resolve(path.dirname(realFile), "../../shared/shell-guard.mjs");
-  return import(pathToFileURL(guardPath).href);
+function getRealPluginDir() {
+  return path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+}
+
+async function loadSharedModules() {
+  const dir = getRealPluginDir();
+  const [guard, sandbox] = await Promise.all([
+    import(pathToFileURL(path.resolve(dir, "../../shared/shell-guard.mjs")).href),
+    import(pathToFileURL(path.resolve(dir, "../../shared/sandbox.mjs")).href),
+  ]);
+  return { guard, sandbox, launcherPath: path.resolve(dir, "../../scripts/plan-sandbox-exec.mjs") };
 }
 
 async function getSession(ctx, sessionID) {
@@ -80,9 +92,187 @@ function collectShellCommands(event) {
   return commands;
 }
 
+function describeAttempts(result) {
+  const attempts = Array.isArray(result?.attempts) ? result.attempts : [];
+  if (attempts.length === 0) return "no backend supported on this platform";
+  return attempts.map((a) => `${a.backend}: ${a.ok ? "ok" : a.detail}`).join("; ");
+}
+
+/**
+ * Layer 2 router for OpenCode.
+ *
+ * OpenCode's `shell.hook("create.before")` event carries no session ID, and it
+ * runs before the shell tool injects OPENCODE_SESSION_ID into the environment.
+ * So while any session is in Plan mode, shell spawns are routed through a shim
+ * that has the same basename as the real shell (keeping OpenCode's argument
+ * construction and permission grammar identical). At runtime the shim compares
+ * OPENCODE_SESSION_ID with the list of Plan sessions: Plan sessions are
+ * sandboxed, everything else execs the real shell untouched.
+ */
+export function createSandboxRouter({
+  sandbox,
+  launcherPath,
+  planDir,
+  env = process.env,
+  config,
+  nodePath,
+  shimDir,
+  probe,
+  now = () => Date.now(),
+  hasShellHook = true,
+  logger = (message) => process.stderr.write(`${message}\n`),
+}) {
+  const cfg = config ? sandbox.normalizeSandboxConfig(config) : sandbox.getSandboxConfig(env);
+  const node = nodePath === undefined ? sandbox.findNodeBinary(env) : nodePath;
+  const shims = shimDir ?? sandbox.getOpenCodeShimDir(env);
+  const planSessions = new Map();
+  const warned = new Set();
+  let probeCache = null;
+
+  const warnOnce = (key, message) => {
+    if (warned.has(key)) return;
+    warned.add(key);
+    try {
+      logger(`[t3-plan] ${message}`);
+    } catch {
+      // Logging must never break tool execution.
+    }
+  };
+
+  for (const warning of cfg.warnings) {
+    warnOnce(`config:${warning}`, warning);
+  }
+
+  const prune = () => {
+    const t = now();
+    for (const [id, lastSeen] of planSessions) {
+      if (t - lastSeen > PLAN_SESSION_TTL_MS) planSessions.delete(id);
+    }
+  };
+
+  const runProbe = (cwd) => {
+    const t = now();
+    if (!probeCache || t - probeCache.at > STRICT_PROBE_TTL_MS) {
+      const result = probe ? probe(cwd) : sandbox.probeSandboxAvailability({ config: cfg, cwd, env });
+      probeCache = { at: t, result };
+    }
+    return probeCache.result;
+  };
+
+  const activeSessions = () => {
+    prune();
+    return [...planSessions.keys()];
+  };
+
+  const isShim = (shellPath) => {
+    const resolvedShims = sandbox.realpathOrNull(shims) ?? shims;
+    const resolvedShell = sandbox.realpathOrNull(shellPath) ?? shellPath;
+    return sandbox.isWithin(resolvedShell, resolvedShims) || sandbox.isWithin(shellPath, shims);
+  };
+
+  return {
+    config: cfg,
+
+    track(sessionID, inPlan) {
+      if (!sessionID) return;
+      if (inPlan) {
+        planSessions.set(sessionID, now());
+      } else {
+        planSessions.delete(sessionID);
+      }
+    },
+
+    forget(sessionID) {
+      if (sessionID) planSessions.delete(sessionID);
+    },
+
+    activeSessions,
+
+    /** Human-readable policy line for /plan status. */
+    describe(cwd) {
+      if (cfg.mode === "off") return "Kernel sandbox: OFF (T3_PLAN_SANDBOX=off); only the static guard applies.";
+      const result = runProbe(cwd);
+      const policy = `mode=${cfg.mode}, backend=${cfg.backend}, network=${cfg.network}, pid=${cfg.pidNamespace}`;
+      if (!hasShellHook) return `Kernel sandbox: ${policy}; this OpenCode version does not expose shell.hook, so only the static guard applies.`;
+      if (!node) return `Kernel sandbox: ${policy}; Node.js was not found for the launcher, so only the static guard applies.`;
+      return result.available
+        ? `Kernel sandbox: ${policy}; active backend: ${result.backend}.`
+        : `Kernel sandbox: ${policy}; no backend available (${describeAttempts(result)}).`;
+    },
+
+    /**
+     * Returns a reason string when strict mode cannot be honoured, else null.
+     * Runs in execute.before (which knows the session), so every way the later
+     * create.before routing could fail is checked here, before anything spawns.
+     */
+    strictProblem(cwd) {
+      if (cfg.mode !== "strict") return null;
+      if (!hasShellHook) return "this OpenCode version does not expose shell.hook";
+      if (!node) return "Node.js was not found for the sandbox launcher";
+      // OpenCode resolves the shell from its config or $SHELL; the shim must be creatable for it.
+      const predictedShell = env.SHELL?.trim() || "/bin/sh";
+      try {
+        if (!sandbox.ensureOpenCodeShim({ realShell: predictedShell, shimDir: shims, nodePath: node, launcherPath })) {
+          return `the shell name ${JSON.stringify(path.basename(predictedShell))} cannot be shimmed`;
+        }
+      } catch (err) {
+        return `the shell shim directory ${shims} is not writable (${err instanceof Error ? err.message : String(err)})`;
+      }
+      const result = runProbe(cwd);
+      return result.available ? null : `no kernel sandbox backend is available (${describeAttempts(result)})`;
+    },
+
+    /** Mutates a shell `create.before` event in place. Returns true if routed. */
+    route(event) {
+      if (cfg.mode === "off" || !event || typeof event !== "object") return false;
+      const sessions = activeSessions();
+      if (sessions.length === 0) return false;
+      if (!node) {
+        warnOnce("node", "Node.js not found; Plan-mode shell commands use the static guard only.");
+        return false;
+      }
+      const shellEnv = event.env;
+      if (!shellEnv || typeof shellEnv !== "object") return false;
+      // Remote environments receive no local PATH/HOME: leave them untouched.
+      if (typeof shellEnv.PATH !== "string" && typeof shellEnv.HOME !== "string") return false;
+      const realShell = event.shell;
+      if (typeof realShell !== "string" || !realShell.trim() || isShim(realShell)) return false;
+
+      let shimPath = null;
+      try {
+        shimPath = sandbox.ensureOpenCodeShim({ realShell, shimDir: shims, nodePath: node, launcherPath });
+      } catch (err) {
+        warnOnce(`shim:${err instanceof Error ? err.message : String(err)}`, `Could not create the shell shim: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
+      if (!shimPath) {
+        warnOnce(`shim-name:${realShell}`, `Shell ${realShell} has an unsupported name; Plan-mode commands use the static guard only.`);
+        return false;
+      }
+
+      const internal = sandbox.INTERNAL_ENV;
+      shellEnv[internal.SESSIONS] = sessions.join(",");
+      shellEnv[internal.REAL_SHELL] = realShell;
+      shellEnv[internal.PLAN_DIR] = planDir;
+      shellEnv[internal.MODE] = cfg.mode;
+      shellEnv[internal.BACKEND] = cfg.backend;
+      shellEnv[internal.NET] = cfg.network;
+      shellEnv[internal.PID] = cfg.pidNamespace;
+      event.shell = shimPath;
+      return true;
+    },
+  };
+}
+
 export async function setupWithGuard(ctx, guard, options = {}) {
   const { parsePlanArgs, isPathInsideDir, evaluateShellCommand } = guard;
   const planDir = options.planDir || getDefaultOpenCodePlanDir();
+  const hasShellHook = typeof ctx.shell?.hook === "function";
+  const router =
+    options.router ??
+    (options.sandbox
+      ? createSandboxRouter({ ...options.sandbox, planDir, hasShellHook })
+      : null);
 
   await ctx.command.transform((commands) => {
     commands.add({
@@ -101,10 +291,12 @@ export async function setupWithGuard(ctx, guard, options = {}) {
           const active = session?.agent === PLAN_AGENT;
           const activeAgent = session?.agent ?? "unknown";
           const returnAgent = saved?.previousAgent ?? DEFAULT_BUILD_AGENT;
+          const cwd = session?.location?.directory || ctx.location?.directory || process.cwd();
+          const sandboxLine = router ? ` ${router.describe(cwd)}` : "";
           await ctx.session.prompt({
             ...prompt,
             sessionID,
-            text: `[t3-plan] Status check — Plan mode is currently ${active ? "ACTIVE" : "INACTIVE"} (active agent: '${activeAgent}', saved return agent: '${returnAgent}', native plan directory: ${planDir}). Report this status concisely to the user in one or two lines without modifying any files or changing modes.`,
+            text: `[t3-plan] Status check — Plan mode is currently ${active ? "ACTIVE" : "INACTIVE"} (active agent: '${activeAgent}', saved return agent: '${returnAgent}', native plan directory: ${planDir}).${sandboxLine} Report this status concisely to the user in one or two lines without modifying any files or changing modes.`,
             delivery,
           });
           return;
@@ -124,6 +316,7 @@ export async function setupWithGuard(ctx, guard, options = {}) {
             await ctx.session.switchAgent({ sessionID, agent: targetAgent });
           }
           await ctx.storage.remove(storageKey);
+          router?.forget(sessionID);
 
           const text = parsed.instructions
             ? parsed.instructions
@@ -149,6 +342,7 @@ export async function setupWithGuard(ctx, guard, options = {}) {
         if (session?.agent !== PLAN_AGENT) {
           await ctx.session.switchAgent({ sessionID, agent: PLAN_AGENT });
         }
+        router?.track(sessionID, true);
 
         const text =
           parsed.task ||
@@ -199,28 +393,52 @@ export async function setupWithGuard(ctx, guard, options = {}) {
   });
 
   await ctx.tool.hook("execute.before", async (event) => {
-    if (!event || event.tool !== "shell" || typeof event.input?.command !== "string") {
+    if (!event) {
       return;
     }
 
     const { inPlan, cwd } = await resolvePlanSession(ctx, event.sessionID, event.agent);
+    // Refresh Plan-session tracking on every tool call (shell, code mode, ...).
+    router?.track(event.sessionID, inPlan);
     if (!inPlan) {
       return;
     }
 
+    if (event.tool !== "shell" || typeof event.input?.command !== "string") {
+      return;
+    }
+
+    // Layer 1: fast static guard.
     const verdict = evaluateShellCommand(event.input.command, { cwd, allowedWriteDir: planDir });
     if (verdict.blocked) {
       throw new Error(
         `[t3-plan] Plan mode is active: ${verdict.reason} Run /plan off to return to execution mode.`,
       );
     }
+
+    // Layer 2 pre-check: in strict mode, refuse before anything is spawned.
+    const problem = router?.strictProblem(cwd);
+    if (problem) {
+      throw new Error(
+        `[t3-plan] Plan mode requires the kernel read-only sandbox (T3_PLAN_SANDBOX=strict), but ${problem}. Install bubblewrap or build the Landlock helper (./scripts/install.sh), or set T3_PLAN_SANDBOX=auto.`,
+      );
+    }
   });
+
+  // Layer 2: route shell spawns through the sandbox shim while Plan sessions exist.
+  if (router && hasShellHook) {
+    await ctx.shell.hook("create.before", async (event) => {
+      router.route(event);
+    });
+  }
+
+  return { router };
 }
 
 export default {
   id: "t3-plan",
   async setup(ctx) {
-    const guard = await loadSharedGuard();
-    await setupWithGuard(ctx, guard);
+    const { guard, sandbox, launcherPath } = await loadSharedModules();
+    await setupWithGuard(ctx, guard, { sandbox: { sandbox, launcherPath } });
   },
 };

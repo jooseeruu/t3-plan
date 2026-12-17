@@ -1,6 +1,6 @@
 {
   "name": "t3-plan",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Permanent, provider-native /plan slash command for Claude Code and OpenCode in T3 Code",

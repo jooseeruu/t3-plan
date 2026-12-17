@@ -3,13 +3,21 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { evaluateShellCommand, isPathInsideDir, parsePlanArgs } from "../../shared/shell-guard.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import * as sandbox from "../../shared/sandbox.mjs";
+import { evaluateShellCommand, isAutoApprovableReadOnly, isPathInsideDir, parsePlanArgs } from "../../shared/shell-guard.mjs";
+import { describePermissionGate, detectPermissionRules } from "./permission-rules.mjs";
 
 const IMPLEMENT_PLAN_PREFIX = "PLEASE IMPLEMENT THIS PLAN:";
 const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
 const STALE_LOCK_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const SANDBOXED_SHELL_TOOLS = new Set(["Bash"]);
+
+export const DEFAULT_LAUNCHER_PATH = path.resolve(
+  path.dirname(fs.realpathSync(fileURLToPath(import.meta.url))),
+  "../../scripts/plan-sandbox-exec.mjs",
+);
 
 export function getDefaultStateDir() {
   if (process.env.T3_PLAN_STATE_DIR?.trim()) {
@@ -93,6 +101,66 @@ function userPromptOutput(additionalContext) {
   };
 }
 
+/**
+ * Resolve the Layer 2 sandbox context. `options.sandbox` lets tests inject a
+ * deterministic config, paths, and probe without touching global state.
+ */
+function getSandboxContext(options) {
+  const override = options.sandbox ?? {};
+  const config = override.config
+    ? sandbox.normalizeSandboxConfig(override.config)
+    : sandbox.getSandboxConfig(process.env);
+  return {
+    config,
+    nodePath: override.nodePath ?? process.execPath,
+    launcherPath: override.launcherPath ?? DEFAULT_LAUNCHER_PATH,
+    shell: override.shell ?? sandbox.resolveClaudeShell(process.env),
+    probe: override.probe ?? ((cwd) => sandbox.probeSandboxAvailability({ config, cwd })),
+    permissionGate:
+      override.permissionGate ??
+      ((projectDir) => detectPermissionRules({ env: process.env, projectDir })),
+  };
+}
+
+function projectDirFor(payload) {
+  const fromEnv = process.env.CLAUDE_PROJECT_DIR?.trim();
+  if (fromEnv) return fromEnv;
+  return typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd : process.cwd();
+}
+
+function describeAttempts(probeResult) {
+  const attempts = Array.isArray(probeResult?.attempts) ? probeResult.attempts : [];
+  if (attempts.length === 0) return "no backend supported on this platform";
+  return attempts.map((a) => `${a.backend}: ${a.ok ? "ok" : a.detail}`).join("; ");
+}
+
+function describeSandboxPolicy(sandboxCtx) {
+  const { config } = sandboxCtx;
+  if (config.mode === "off") {
+    return "Kernel sandbox: OFF (T3_PLAN_SANDBOX=off); only the static guard applies.";
+  }
+  return `Kernel sandbox: mode=${config.mode}, backend=${config.backend}, network=${config.network}, pid=${config.pidNamespace}.`;
+}
+
+function sandboxNotes(sandboxCtx, plansDir, gate) {
+  const notes = [];
+  if (sandboxCtx.config.mode !== "off" && gate?.blocking) {
+    notes.push(
+      sandboxCtx.config.mode === "strict"
+        ? "In this session only read-only Bash utilities can run in Plan mode: T3_PLAN_SANDBOX=strict requires the kernel sandbox, but permission rules exist that a sandboxed command would no longer match."
+        : "Bash commands are NOT kernel-sandboxed in this session because permission rules exist that a rewritten command would no longer match; the static guard still applies.",
+    );
+  } else if (sandboxCtx.config.mode !== "off") {
+    notes.push(
+      `Bash commands run inside a kernel read-only sandbox: only ${plansDir} and an ephemeral /tmp are writable, and a standalone \`cd\` does not persist between Bash calls (use \`cd dir && cmd\` or absolute paths).`,
+    );
+  }
+  for (const warning of sandboxCtx.config.warnings) {
+    notes.push(`Sandbox policy warning to report to the user: ${warning}`);
+  }
+  return notes.length > 0 ? ` ${notes.join(" ")}` : "";
+}
+
 function preToolDeny(reason) {
   return {
     hookSpecificOutput: {
@@ -117,13 +185,33 @@ export function handleHookPayload(payload, options = {}) {
 
   if (eventName === "UserPromptSubmit") {
     const prompt = typeof payload.prompt === "string" ? payload.prompt : "";
+    const enterNotes = () => {
+      const sandboxCtx = getSandboxContext(options);
+      const gate = sandboxCtx.config.mode === "off" ? null : sandboxCtx.permissionGate(projectDirFor(payload));
+      return sandboxNotes(sandboxCtx, plansDir, gate);
+    };
     const parsedSlash = parsePlanArgs(prompt, { stripSlashPrefix: true });
 
     if (parsedSlash !== null) {
       if (parsedSlash.action === "status") {
         const active = Boolean(readLock(lockPath));
+        const sandboxCtx = getSandboxContext(options);
+        let sandboxLine = describeSandboxPolicy(sandboxCtx);
+        if (sandboxCtx.config.mode !== "off") {
+          const cwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd : process.cwd();
+          const gate = sandboxCtx.permissionGate(projectDirFor(payload));
+          if (gate.blocking) {
+            sandboxLine += ` Not applied to Bash in this session: permission rules exist that a rewritten command would no longer match (${describePermissionGate(gate)}).`;
+          } else {
+            const probe = sandboxCtx.probe(cwd);
+            sandboxLine += probe.available
+              ? ` Active backend: ${probe.backend}.`
+              : ` No kernel backend available (${describeAttempts(probe)}); ${sandboxCtx.config.mode === "strict" ? "Bash is blocked in Plan mode" : "falling back to the static guard"}.`;
+          }
+        }
+        const warnings = sandboxCtx.config.warnings.length > 0 ? ` Warnings: ${sandboxCtx.config.warnings.join(" ")}` : "";
         return userPromptOutput(
-          `[t3-plan] Status: Plan mode is ${active ? "ACTIVE" : "INACTIVE"} for this Claude session. Native plan directory: ${plansDir}. Report this status concisely to the user without modifying any files.`,
+          `[t3-plan] Status: Plan mode is ${active ? "ACTIVE" : "INACTIVE"} for this Claude session. Native plan directory: ${plansDir}. ${sandboxLine}${warnings} Report this status concisely to the user without modifying any files.`,
         );
       }
 
@@ -147,7 +235,7 @@ export function handleHookPayload(payload, options = {}) {
         enteredAt: new Date(nowMs).toISOString(),
       });
       return userPromptOutput(
-        `[t3-plan] Persistent /plan mode is now ACTIVE for this session. Call EnterPlanMode first (if not already in plan mode), explore read-only, write your plan file in ${plansDir}, and finish with ExitPlanMode so T3 Code displays the native plan card. Repository writes are blocked until the user runs /plan off or clicks Implement Plan.`,
+        `[t3-plan] Persistent /plan mode is now ACTIVE for this session. Call EnterPlanMode first (if not already in plan mode), explore read-only, write your plan file in ${plansDir}, and finish with ExitPlanMode so T3 Code displays the native plan card. Repository writes are blocked until the user runs /plan off or clicks Implement Plan.${enterNotes()}`,
       );
     }
 
@@ -164,7 +252,7 @@ export function handleHookPayload(payload, options = {}) {
     }
 
     return userPromptOutput(
-      `[t3-plan] Persistent /plan mode is STILL ACTIVE for this session. T3 Code may have reset permissionMode between turns, so call EnterPlanMode first if you are not currently in plan mode, keep all exploration read-only, update your plan file in ${plansDir}, and call ExitPlanMode when ready for review. Do NOT modify repository files until the user runs /plan off or clicks Implement Plan.`,
+      `[t3-plan] Persistent /plan mode is STILL ACTIVE for this session. T3 Code may have reset permissionMode between turns, so call EnterPlanMode first if you are not currently in plan mode, keep all exploration read-only, update your plan file in ${plansDir}, and call ExitPlanMode when ready for review. Do NOT modify repository files until the user runs /plan off or clicks Implement Plan.${enterNotes()}`,
     );
   }
 
@@ -190,12 +278,78 @@ export function handleHookPayload(payload, options = {}) {
 
     if (SHELL_TOOLS.has(toolName)) {
       const command = typeof toolInput.command === "string" ? toolInput.command : "";
+
+      // Layer 1: fast static guard (obvious and network mutations).
       const verdict = evaluateShellCommand(command, { cwd, allowedWriteDir: plansDir });
       if (verdict.blocked) {
         return preToolDeny(
           `[t3-plan] Plan mode is active: ${verdict.reason} Run /plan off (or click Implement Plan in T3 Code) to return to execution mode.`,
         );
       }
+
+      // Layer 2: kernel read-only sandbox (POSIX shells only).
+      if (!SANDBOXED_SHELL_TOOLS.has(toolName) || !command.trim()) {
+        return {};
+      }
+      const sandboxCtx = getSandboxContext(options);
+      if (sandboxCtx.config.mode === "off") {
+        return {};
+      }
+
+      // Claude evaluates permissions on the rewritten command, so a wrapped `ls`
+      // would lose Claude's native read-only auto-approval (in native Plan mode
+      // T3 Code would show an approval card for it, and a hook "allow" cannot
+      // help: Claude re-checks the rewritten command against its Plan-mode
+      // write floor). Commands that can neither write nor run other programs
+      // gain nothing from the sandbox, so they are always left to Claude.
+      if (isAutoApprovableReadOnly(command, { cwd, restrictPaths: false })) {
+        return {};
+      }
+
+      // Claude Code matches permission rules against the rewritten command, so
+      // wrapping would hide the real command from deny/ask rules. Never weaken
+      // them: if any could apply, keep Claude's native behaviour untouched.
+      const gate = sandboxCtx.permissionGate(projectDirFor(payload));
+      if (gate.blocking) {
+        if (sandboxCtx.config.mode === "strict") {
+          return preToolDeny(
+            `[t3-plan] Plan mode requires the kernel read-only sandbox (T3_PLAN_SANDBOX=strict), but sandboxing this command would bypass Claude Code permission rules (${describePermissionGate(gate)}). Set T3_PLAN_SANDBOX=auto to fall back to the static guard for this session.`,
+          );
+        }
+        return {};
+      }
+
+      if (sandboxCtx.config.mode === "strict") {
+        const probe = sandboxCtx.probe(cwd);
+        if (!probe.available) {
+          return preToolDeny(
+            `[t3-plan] Plan mode requires the kernel read-only sandbox (T3_PLAN_SANDBOX=strict), but no backend is available (${describeAttempts(probe)}). Install bubblewrap or build the Landlock helper (./scripts/install.sh), or set T3_PLAN_SANDBOX=auto.`,
+          );
+        }
+      }
+
+      const wrapParams = {
+        nodePath: sandboxCtx.nodePath,
+        launcherPath: sandboxCtx.launcherPath,
+        planDir: plansDir,
+        shell: sandboxCtx.shell,
+        config: sandboxCtx.config,
+      };
+      if (sandbox.isCanonicalWrappedCommand(command, wrapParams)) {
+        return {};
+      }
+
+      // permissionDecision is intentionally omitted (passthrough): Claude Code
+      // and T3 Code keep their own permission flow for the sandboxed command.
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          updatedInput: {
+            ...toolInput,
+            command: sandbox.buildClaudeWrappedCommand({ ...wrapParams, command }),
+          },
+        },
+      };
     }
 
     return {};

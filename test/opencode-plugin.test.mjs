@@ -3,15 +3,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import * as sandboxModule from "../shared/sandbox.mjs";
 import * as guard from "../shared/shell-guard.mjs";
 import { setupWithGuard } from "../opencode/plugins/t3-plan.js";
 
-function createMockCtx({ repoDir, initialSessions = {} }) {
+const LAUNCHER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../scripts/plan-sandbox-exec.mjs");
+
+function createMockCtx({ repoDir, initialSessions = {}, withShellHook = false }) {
   const commands = new Map();
   const storage = new Map();
   const sessions = new Map(Object.entries(initialSessions));
   const permissionHooks = [];
   const toolHooks = [];
+  const shellHooks = [];
   const calls = { switchAgent: [], prompt: [] };
 
   const ctx = {
@@ -59,6 +65,15 @@ function createMockCtx({ repoDir, initialSessions = {} }) {
         if (name === "execute.before") toolHooks.push(fn);
       },
     },
+    ...(withShellHook
+      ? {
+          shell: {
+            async hook(name, fn) {
+              if (name === "create.before") shellHooks.push(fn);
+            },
+          },
+        }
+      : {}),
   };
 
   return {
@@ -78,6 +93,13 @@ function createMockCtx({ repoDir, initialSessions = {} }) {
         await hook(event);
       }
     },
+    async evalShellCreate(event) {
+      for (const hook of shellHooks) {
+        await hook(event);
+      }
+      return event;
+    },
+    shellHookCount: () => shellHooks.length,
   };
 }
 
@@ -215,6 +237,244 @@ test("OpenCode plugin registers /plan, uses native plan agent, enforces read-onl
       effect: "allow",
     });
     assert.equal(normalEdit.effect, "allow");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+function shellEvent(command, overrides = {}) {
+  return {
+    command,
+    cwd: "/repo",
+    timeout: 0,
+    shell: "/bin/bash",
+    env: { PATH: "/usr/bin:/bin", HOME: "/home/u", TERM: "xterm-256color" },
+    ...overrides,
+  };
+}
+
+test("OpenCode Layer 2 router: routes only while Plan sessions exist, keeps command untouched, tracks sessions exactly", async () => {
+  const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-plan-oc-l2-")));
+  const repoDir = path.join(tmpRoot, "repo");
+  const planDir = path.join(tmpRoot, "plan");
+  const shimDir = path.join(tmpRoot, "shims");
+  fs.mkdirSync(repoDir, { recursive: true });
+  let clock = 1_000_000;
+  const logs = [];
+
+  try {
+    const mock = createMockCtx({
+      repoDir,
+      withShellHook: true,
+      initialSessions: {
+        p1: { id: "p1", agent: "build", location: { directory: repoDir } },
+        "p1-child": { id: "p1-child", agent: "general", parentID: "p1", location: { directory: repoDir } },
+        b1: { id: "b1", agent: "build", location: { directory: repoDir } },
+      },
+    });
+    const { router } = await setupWithGuard(mock.ctx, guard, {
+      planDir,
+      sandbox: {
+        sandbox: sandboxModule,
+        launcherPath: "/opt/t3-plan/scripts/plan-sandbox-exec.mjs",
+        nodePath: "/usr/bin/node",
+        shimDir,
+        config: { mode: "auto" },
+        probe: () => ({ available: true, backend: "bwrap", attempts: [] }),
+        now: () => clock,
+        logger: (m) => logs.push(m),
+      },
+    });
+    assert.equal(mock.shellHookCount(), 1);
+    const planCmd = mock.commands.get("plan");
+
+    // 1. No plan sessions → spawns untouched (zero overhead for normal use).
+    await mock.evalToolBefore({ tool: "shell", sessionID: "b1", agent: "build", input: { command: "make" } });
+    const untouched = await mock.evalShellCreate(shellEvent("make"));
+    assert.equal(untouched.shell, "/bin/bash");
+    assert.equal(untouched.env.T3_PLAN_INTERNAL_SESSIONS, undefined);
+
+    // 2. Enter /plan on p1 → its shell spawns are routed through the same-basename shim.
+    await planCmd.execute({ sessionID: "p1", prompt: { text: "design" } });
+    await mock.evalToolBefore({ tool: "shell", sessionID: "p1", agent: "plan", input: { command: "./sneaky.sh" } });
+    const routed = await mock.evalShellCreate(shellEvent("./sneaky.sh"));
+    assert.equal(routed.command, "./sneaky.sh", "command shown in T3 Code and logs stays untouched");
+    assert.equal(routed.shell, path.join(shimDir, "bash"), "shim keeps the real shell basename");
+    assert.equal(routed.env.T3_PLAN_INTERNAL_SESSIONS, "p1");
+    assert.equal(routed.env.T3_PLAN_INTERNAL_REAL_SHELL, "/bin/bash");
+    assert.equal(routed.env.T3_PLAN_INTERNAL_PLAN_DIR, planDir);
+    assert.equal(routed.env.T3_PLAN_INTERNAL_MODE, "auto");
+    assert.equal(routed.env.T3_PLAN_INTERNAL_NET, "allow");
+    assert.equal(routed.env.T3_PLAN_INTERNAL_PID, "isolate");
+    assert.match(fs.readFileSync(routed.shell, "utf8"), /--opencode-shim/);
+
+    // 3. A child subagent of the plan session is tracked too.
+    await mock.evalToolBefore({ tool: "read", sessionID: "p1-child", agent: "general", input: {} });
+    assert.deepEqual(router.activeSessions().sort(), ["p1", "p1-child"]);
+
+    // 4. Concurrent build session spawns are routed but carry the plan-only list
+    //    (the shim execs the real shell for them at runtime).
+    const concurrent = await mock.evalShellCreate(shellEvent("make", { shell: "/usr/bin/zsh" }));
+    assert.equal(concurrent.shell, path.join(shimDir, "zsh"));
+    assert.ok(!concurrent.env.T3_PLAN_INTERNAL_SESSIONS.split(",").includes("b1"));
+
+    // 5. Idempotent: an event already pointing at a shim is not re-routed.
+    const again = await mock.evalShellCreate(shellEvent("ls", { shell: path.join(shimDir, "bash") }));
+    assert.equal(again.env.T3_PLAN_INTERNAL_REAL_SHELL, undefined);
+
+    // 6. Remote environment (no local PATH/HOME) or missing env → untouched.
+    const remote = await mock.evalShellCreate(shellEvent("ls", { env: { TERM: "xterm-256color", OPENCODE_TERMINAL: "1" } }));
+    assert.equal(remote.shell, "/bin/bash");
+    const noEnv = await mock.evalShellCreate(shellEvent("ls", { env: undefined }));
+    assert.equal(noEnv.shell, "/bin/bash");
+
+    // 7. Agent switched away from plan via the UI (no /plan off): the next tool
+    //    call of that session untracks it before its own spawn.
+    mock.sessions.get("p1").agent = "build";
+    await mock.evalToolBefore({ tool: "shell", sessionID: "p1", agent: "build", input: { command: "make" } });
+    assert.deepEqual(router.activeSessions(), ["p1-child"]);
+
+    // 8. TTL: stale plan sessions stop routing; any new tool call re-registers them.
+    clock += 16 * 60 * 1000;
+    const expired = await mock.evalShellCreate(shellEvent("ls"));
+    assert.equal(expired.shell, "/bin/bash");
+    mock.sessions.get("p1").agent = "plan";
+    await mock.evalToolBefore({ tool: "shell", sessionID: "p1", agent: "plan", input: { command: "ls" } });
+    assert.equal((await mock.evalShellCreate(shellEvent("ls"))).env.T3_PLAN_INTERNAL_SESSIONS, "p1");
+
+    // 9. /plan off forgets the session immediately.
+    await planCmd.execute({ sessionID: "p1", prompt: { text: "off" } });
+    assert.deepEqual(router.activeSessions(), []);
+    assert.equal((await mock.evalShellCreate(shellEvent("ls"))).shell, "/bin/bash");
+
+    // 10. Status reports the sandbox policy.
+    await planCmd.execute({ sessionID: "b1", prompt: { text: "status" } });
+    assert.match(mock.calls.prompt.at(-1).text, /Kernel sandbox: mode=auto.*active backend: bwrap/);
+    assert.deepEqual(logs, []);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("OpenCode Layer 2 router: off mode, strict pre-check, and missing shell.hook", async () => {
+  const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-plan-oc-strict-")));
+  const repoDir = path.join(tmpRoot, "repo");
+  fs.mkdirSync(repoDir, { recursive: true });
+  const sessions = { p: { id: "p", agent: "plan", location: { directory: repoDir } } };
+  const common = { sandbox: sandboxModule, launcherPath: "/x.mjs", nodePath: "/usr/bin/node", shimDir: path.join(tmpRoot, "s") };
+  const unavailable = () => ({ available: false, backend: "none", attempts: [{ backend: "bwrap", ok: false, detail: "bwrap not found" }] });
+
+  try {
+    // off: nothing routed, nothing thrown.
+    const off = createMockCtx({ repoDir, withShellHook: true, initialSessions: structuredClone(sessions) });
+    await setupWithGuard(off.ctx, guard, { planDir: tmpRoot, sandbox: { ...common, config: { mode: "off" } } });
+    await off.evalToolBefore({ tool: "shell", sessionID: "p", agent: "plan", input: { command: "ls" } });
+    assert.equal((await off.evalShellCreate(shellEvent("ls"))).shell, "/bin/bash");
+
+    // strict + unavailable backend: refuse before anything is spawned (Layer 1 still first).
+    const strict = createMockCtx({ repoDir, withShellHook: true, initialSessions: structuredClone(sessions) });
+    await setupWithGuard(strict.ctx, guard, { planDir: tmpRoot, sandbox: { ...common, config: { mode: "strict" }, probe: unavailable } });
+    await assert.rejects(
+      () => strict.evalToolBefore({ tool: "shell", sessionID: "p", agent: "plan", input: { command: "ls" } }),
+      /T3_PLAN_SANDBOX=strict.*bwrap not found/,
+    );
+    await assert.rejects(
+      () => strict.evalToolBefore({ tool: "shell", sessionID: "p", agent: "plan", input: { command: "rm -rf x" } }),
+      /Command `rm` is blocked/,
+    );
+
+    // strict + OpenCode without shell.hook: cannot sandbox → refuse.
+    const legacy = createMockCtx({ repoDir, withShellHook: false, initialSessions: structuredClone(sessions) });
+    await setupWithGuard(legacy.ctx, guard, { planDir: tmpRoot, sandbox: { ...common, config: { mode: "strict" }, probe: () => ({ available: true, backend: "bwrap", attempts: [] }) } });
+    await assert.rejects(
+      () => legacy.evalToolBefore({ tool: "shell", sessionID: "p", agent: "plan", input: { command: "ls" } }),
+      /does not expose shell\.hook/,
+    );
+
+    // strict + shim directory not writable (a file blocks it) → refuse before spawning.
+    const blocked = path.join(tmpRoot, "blocked-shims");
+    fs.writeFileSync(blocked, "not a directory");
+    const unwritable = createMockCtx({ repoDir, withShellHook: true, initialSessions: structuredClone(sessions) });
+    await setupWithGuard(unwritable.ctx, guard, {
+      planDir: tmpRoot,
+      sandbox: { ...common, shimDir: path.join(blocked, "s"), env: { SHELL: "/bin/bash" }, config: { mode: "strict" }, probe: () => ({ available: true, backend: "bwrap", attempts: [] }) },
+    });
+    await assert.rejects(
+      () => unwritable.evalToolBefore({ tool: "shell", sessionID: "p", agent: "plan", input: { command: "ls" } }),
+      /shim directory .* is not writable/,
+    );
+
+    // strict + unshimmable shell name → refuse.
+    const oddShell = createMockCtx({ repoDir, withShellHook: true, initialSessions: structuredClone(sessions) });
+    await setupWithGuard(oddShell.ctx, guard, {
+      planDir: tmpRoot,
+      sandbox: { ...common, env: { SHELL: "/opt/my shell" }, config: { mode: "strict" }, probe: () => ({ available: true, backend: "bwrap", attempts: [] }) },
+    });
+    await assert.rejects(
+      () => oddShell.evalToolBefore({ tool: "shell", sessionID: "p", agent: "plan", input: { command: "ls" } }),
+      /cannot be shimmed/,
+    );
+
+    // auto + node missing: route() declines (static guard only) and warns once.
+    const logs = [];
+    const noNode = createMockCtx({ repoDir, withShellHook: true, initialSessions: structuredClone(sessions) });
+    await setupWithGuard(noNode.ctx, guard, { planDir: tmpRoot, sandbox: { ...common, nodePath: null, config: { mode: "auto" }, logger: (m) => logs.push(m) } });
+    await noNode.evalToolBefore({ tool: "shell", sessionID: "p", agent: "plan", input: { command: "ls" } });
+    assert.equal((await noNode.evalShellCreate(shellEvent("ls"))).shell, "/bin/bash");
+    await noNode.evalShellCreate(shellEvent("ls"));
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /Node\.js not found/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+const liveBwrap =
+  process.platform === "linux" &&
+  sandboxModule.probeSandboxAvailability({ config: sandboxModule.normalizeSandboxConfig({ backend: "bwrap" }) }).available;
+
+test("OpenCode Layer 2 end-to-end: generated shim + real launcher sandbox plan sessions only", { skip: !liveBwrap && "bwrap unavailable" }, async () => {
+  const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-plan-oc-e2e-")));
+  const repoDir = path.join(tmpRoot, "repo");
+  const planDir = path.join(tmpRoot, "plan");
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(planDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, "sneaky.sh"), "#!/bin/sh\ntouch pwned.txt && echo WROTE\n", { mode: 0o755 });
+
+  try {
+    const mock = createMockCtx({
+      repoDir,
+      withShellHook: true,
+      initialSessions: {
+        ses_plan: { id: "ses_plan", agent: "plan", location: { directory: repoDir } },
+        ses_build: { id: "ses_build", agent: "build", location: { directory: repoDir } },
+      },
+    });
+    await setupWithGuard(mock.ctx, guard, {
+      planDir,
+      sandbox: { sandbox: sandboxModule, launcherPath: LAUNCHER, nodePath: process.execPath, shimDir: path.join(tmpRoot, "shims"), config: { mode: "auto" } },
+    });
+    await mock.evalToolBefore({ tool: "shell", sessionID: "ses_plan", agent: "plan", input: { command: "./sneaky.sh" } });
+    const event = await mock.evalShellCreate(shellEvent("./sneaky.sh", { cwd: repoDir, env: { ...process.env, LC_ALL: "C", LANG: "C" } }));
+
+    // Emulate OpenCode: the shell tool's mutator adds OPENCODE_SESSION_ID after
+    // create.before, then the process is spawned as [shell, "-c", command].
+    const spawnAs = (sessionID) =>
+      spawnSync(event.shell, ["-c", event.command], {
+        cwd: repoDir,
+        env: { ...event.env, OPENCODE_SESSION_ID: sessionID },
+        encoding: "utf8",
+      });
+
+    const planRun = spawnAs("ses_plan");
+    assert.notEqual(planRun.status, 0);
+    assert.match(planRun.stderr, /Read-only file system/);
+    assert.equal(fs.existsSync(path.join(repoDir, "pwned.txt")), false);
+
+    const buildRun = spawnAs("ses_build");
+    assert.equal(buildRun.status, 0, buildRun.stderr);
+    assert.equal(buildRun.stdout, "WROTE\n");
+    assert.equal(fs.existsSync(path.join(repoDir, "pwned.txt")), true, "non-plan sessions run natively");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

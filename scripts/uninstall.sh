@@ -21,7 +21,8 @@ Options:
   --opencode      Uninstall only OpenCode integration
   --all           Uninstall both providers (default)
   --dry-run       Print planned actions without making changes
-  --purge-cache   Also remove t3-plan session state cache directory
+  --purge-cache   Also remove the t3-plan cache (Claude session state, compiled
+                  Landlock helper, OpenCode shell shims)
   -h, --help      Show this help message
 EOF
 }
@@ -134,16 +135,41 @@ if $UNINSTALL_OPENCODE; then
   fi
 fi
 
-if $PURGE_CACHE; then
-  CACHE_DIR="${T3_PLAN_STATE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/t3-plan}"
-  if [[ -d "$CACHE_DIR" ]]; then
+purge_dir() {
+  local dir="$1"
+  local real home_real
+  real="$(readlink -f "$dir" 2>/dev/null || printf '%s' "$dir")"
+  home_real="$(readlink -f "$HOME" 2>/dev/null || printf '%s' "$HOME")"
+  case "$real" in
+    ""|/|/home|/root|/tmp|/usr|/etc|/var|/opt|"$HOME"|"$home_real"|"$HOME/.cache"|"$home_real/.cache")
+      echo "[warn] Refusing to purge unsafe path: $dir" >&2
+      return 0
+      ;;
+  esac
+  if [[ -d "$dir" ]]; then
     if $DRY_RUN; then
-      echo "[dry-run] Would remove cache directory $CACHE_DIR"
+      echo "[dry-run] Would remove directory $dir"
     else
-      rm -rf "$CACHE_DIR"
-      echo "[ok] Removed cache directory $CACHE_DIR"
+      rm -rf "$dir"
+      echo "[ok] Removed directory $dir"
     fi
   else
-    echo "[ok] Cache directory already absent: $CACHE_DIR"
+    echo "[ok] Already absent: $dir"
+  fi
+}
+
+if $PURGE_CACHE; then
+  # Claude session locks, compiled Landlock helper (bin/), OpenCode shims (opencode-shells/).
+  purge_dir "${XDG_CACHE_HOME:-$HOME/.cache}/t3-plan"
+  if [[ -n "${T3_PLAN_STATE_DIR:-}" ]]; then
+    purge_dir "$T3_PLAN_STATE_DIR"
+  fi
+  if [[ -n "${T3_PLAN_LANDLOCK_BIN:-}" && -f "$T3_PLAN_LANDLOCK_BIN" && "$(basename "$T3_PLAN_LANDLOCK_BIN")" == "t3-plan-landlock" ]]; then
+    if $DRY_RUN; then
+      echo "[dry-run] Would remove Landlock helper $T3_PLAN_LANDLOCK_BIN"
+    else
+      rm -f "$T3_PLAN_LANDLOCK_BIN"
+      echo "[ok] Removed Landlock helper $T3_PLAN_LANDLOCK_BIN"
+    fi
   fi
 fi

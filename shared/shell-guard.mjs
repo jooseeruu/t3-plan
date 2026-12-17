@@ -34,6 +34,9 @@ const PRIVILEGE_COMMANDS = new Set(["sudo", "su", "doas"]);
 
 const SHELL_INTERPRETERS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 
+// t3-plan's own sandbox launcher: inspect the command(s) it would run.
+const SANDBOX_LAUNCHER_NAMES = new Set(["plan-sandbox-exec", "plan-sandbox-exec.mjs"]);
+
 const GIT_READ_ONLY_SUBCOMMANDS = new Set([
   "status",
   "diff",
@@ -900,6 +903,18 @@ function firstNonFlag(args, valueFlags = []) {
   return null;
 }
 
+function evaluateLauncherArgs(args, opts, depth) {
+  // Every token following a `-c` is a candidate command (a flag value could
+  // itself be "-c"), so evaluate all of them.
+  for (let i = 0; i < args.length - 1; i += 1) {
+    if (args[i] === "-c") {
+      const nested = evaluateShellCommandInternal(args[i + 1], opts, depth + 1);
+      if (nested.blocked) return nested;
+    }
+  }
+  return { blocked: false };
+}
+
 function evaluateSegmentTokens(tokens, opts, depth) {
   const args = stripWrappers(tokens);
   if (args.length === 0) return { blocked: false };
@@ -907,6 +922,16 @@ function evaluateSegmentTokens(tokens, opts, depth) {
   const cmd = path.basename(args[0]);
   const cmdLower = cmd.toLowerCase();
   const rest = args.slice(1);
+
+  if (SANDBOX_LAUNCHER_NAMES.has(cmdLower)) {
+    return evaluateLauncherArgs(rest, opts, depth);
+  }
+  if ((cmdLower === "node" || cmdLower === "nodejs") && rest.length > 0) {
+    const scriptIndex = rest.findIndex((a) => !a.startsWith("-"));
+    if (scriptIndex !== -1 && SANDBOX_LAUNCHER_NAMES.has(path.basename(rest[scriptIndex]).toLowerCase())) {
+      return evaluateLauncherArgs(rest.slice(scriptIndex + 1), opts, depth);
+    }
+  }
 
   if (PRIVILEGE_COMMANDS.has(cmdLower)) {
     return { blocked: true, reason: `Privilege escalation command \`${cmd}\` is blocked in Plan mode.` };
@@ -1150,4 +1175,128 @@ function evaluateShellCommandInternal(command, opts, depth) {
  */
 export function evaluateShellCommand(command, { cwd = process.cwd(), allowedWriteDir } = {}) {
   return evaluateShellCommandInternal(command, { cwd, allowedWriteDir }, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Conservative read-only classifier.
+//
+// Identifies commands built only from local utilities that cannot write files,
+// execute other programs, or reach the network. The Claude Code hook leaves
+// these untouched so Claude's native read-only handling (no approval prompts in
+// Plan mode) keeps working; the kernel sandbox would add nothing for them.
+// With `restrictPaths` (default) every path argument must also stay inside the
+// working directory.
+// ---------------------------------------------------------------------------
+
+const AUTO_READ_ONLY_COMMANDS = new Set([
+  "ls", "cat", "head", "tail", "wc", "pwd", "echo", "printf", "true", "false",
+  "stat", "file", "du", "df", "tree", "basename", "dirname", "realpath", "readlink",
+  "which", "uname", "whoami", "id", "date", "sort", "uniq", "cut", "tr", "nl",
+  "diff", "cmp", "comm", "grep", "egrep", "fgrep", "rg", "find", "jq", "git", "sed",
+]);
+
+const AUTO_READ_ONLY_FORBIDDEN_FLAGS = {
+  sort: ["-o", "--output", "--compress-program"],
+  tree: ["-o"],
+  file: ["-C", "--compile"],
+  date: ["-s", "--set"],
+  rg: ["--pre", "--pre-glob"],
+  find: ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"],
+};
+
+const GIT_AUTO_READ_SUBCOMMANDS = new Set([
+  "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file", "blame",
+  "shortlog", "describe", "name-rev", "merge-base", "for-each-ref", "show-ref", "rev-list",
+  "count-objects", "annotate", "check-ignore", "check-attr", "version", "whatchanged", "grep",
+]);
+const GIT_AUTO_GLOBAL_FLAGS = new Set(["--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs"]);
+const GIT_AUTO_FORBIDDEN_FLAGS = ["--output", "-O", "--open-files-in-pager"];
+
+function flagName(token) {
+  const eq = token.indexOf("=");
+  return eq === -1 ? token : token.slice(0, eq);
+}
+
+function isWorkspacePathLike(value, cwd, readDirs) {
+  if (readDirs === null) return true; // paths unrestricted
+  if (value.startsWith("~")) return false;
+  if (value.split("/").includes("..")) return false;
+  if (path.isAbsolute(value)) {
+    const resolved = path.resolve(value);
+    return [cwd, ...readDirs].some((dir) => {
+      const rel = path.relative(dir, resolved);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    });
+  }
+  return true;
+}
+
+function segmentIsAutoReadOnly(tokens, cwd, readDirs) {
+  if (tokens.length === 0) return false;
+  const [cmd, ...args] = tokens;
+  if (cmd.includes("/") || cmd.includes("=") || !AUTO_READ_ONLY_COMMANDS.has(cmd)) return false;
+
+  // sed only in its pure "print line range" form: sed -n 'N[,M]p' [file...]
+  // (any other script could use the `w`/`e` commands to write or execute).
+  if (cmd === "sed") {
+    if (args[0] !== "-n" || !/^\d+(,\d+)?p$/.test(args[1] ?? "")) return false;
+    return args.slice(2).every((a) => !a.startsWith("-") && isWorkspacePathLike(a, cwd, readDirs));
+  }
+
+  let rest = args;
+  let forbidden = AUTO_READ_ONLY_FORBIDDEN_FLAGS[cmd] ?? [];
+  if (cmd === "git") {
+    let i = 0;
+    while (i < args.length && args[i].startsWith("-")) {
+      if (!GIT_AUTO_GLOBAL_FLAGS.has(args[i])) return false;
+      i += 1;
+    }
+    if (!GIT_AUTO_READ_SUBCOMMANDS.has(args[i] ?? "")) return false;
+    rest = args.slice(i + 1);
+    forbidden = GIT_AUTO_FORBIDDEN_FLAGS;
+  }
+
+  const isForbidden = (name) =>
+    forbidden.some((f) => {
+      if (name === f) return true;
+      // Combined short options, e.g. `sort -uo out` carries -o.
+      return /^-[A-Za-z]$/.test(f) && /^-[A-Za-z]{2,}$/.test(name) && name.slice(1).includes(f[1]);
+    });
+
+  let positionals = 0;
+  for (const arg of rest) {
+    if (arg.startsWith("-") && arg !== "-") {
+      if (isForbidden(flagName(arg))) return false;
+      if (arg.includes("=") && !isWorkspacePathLike(arg.slice(arg.indexOf("=") + 1), cwd, readDirs)) return false;
+      continue;
+    }
+    positionals += 1;
+    if (!isWorkspacePathLike(arg, cwd, readDirs)) return false;
+  }
+  // `uniq IN OUT` writes OUT.
+  if (cmd === "uniq" && positionals > 1) return false;
+  return true;
+}
+
+/**
+ * True only for commands that are clearly read-only, local, and confined to the
+ * working directory. Conservative by design: `false` just means "let Claude's
+ * normal permission flow decide".
+ */
+export function isAutoApprovableReadOnly(command, { cwd = process.cwd(), readDirs = [], restrictPaths = true } = {}) {
+  if (typeof command !== "string" || !command.trim() || command.length > 4000) return false;
+  // Benign redirections only; everything else that could redirect, expand,
+  // substitute, group, background, or escape is rejected outright.
+  const normalized = command.replace(/(^|\s)(?:[12]?>\/dev\/null|2>&1|1>&2|>&2)(?=\s|$)/g, " ");
+  if (/[`$<>(){}\\\n\r!]/.test(normalized)) return false;
+  if (/(^|[^&])&(?!&)/.test(normalized.replace(/&&/g, "  "))) return false;
+
+  const { segments, substitutions } = scanShell(normalized);
+  if (substitutions.length > 0 || segments.length === 0) return false;
+  const base = typeof cwd === "string" && cwd.trim() ? path.resolve(cwd) : process.cwd();
+  for (const seg of segments) {
+    if (seg.redirections.length > 0) return false;
+    if (!segmentIsAutoReadOnly(seg.tokens, base, restrictPaths ? readDirs : null)) return false;
+  }
+  return true;
 }
