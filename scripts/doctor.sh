@@ -221,7 +221,7 @@ if $CHECK_CLAUDE; then
     if node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$SETTINGS_FILE" 2>/dev/null; then
       pass "Claude settings.json is valid JSON"
       if node "$REPO_DIR/scripts/claude-settings.mjs" status --settings "$SETTINGS_FILE" --hook "$HOOK_SCRIPT" >/dev/null 2>&1; then
-        pass "Claude settings.json contains UserPromptSubmit, PreToolUse, and SessionEnd hooks"
+        pass "Claude settings.json contains UserPromptSubmit, PreToolUse, PermissionRequest, and SessionEnd hooks"
       else
         fail "Claude settings.json is missing one or more managed t3-plan hooks"
       fi

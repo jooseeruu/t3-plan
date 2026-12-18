@@ -17,14 +17,14 @@ import path from "node:path";
 // the file-path checks it runs on read/write commands.
 const RELEVANT_TOOLS = new Set(["bash", "read", "edit", "write", "multiedit", "notebookedit", "glob", "grep", "ls"]);
 
-export function isRelevantRule(rule) {
+export function isRelevantRule(rule, toolSet = RELEVANT_TOOLS) {
   if (typeof rule !== "string") return true;
   const tool = rule.split("(")[0].trim().toLowerCase();
   if (!tool || tool.includes("*")) return true;
-  return RELEVANT_TOOLS.has(tool);
+  return toolSet.has(tool);
 }
 
-export function rulesFromSettingsObject(obj, source) {
+export function rulesFromSettingsObject(obj, source, toolSet = RELEVANT_TOOLS) {
   const found = [];
   const perms = obj && typeof obj === "object" ? obj.permissions : undefined;
   if (!perms || typeof perms !== "object") return found;
@@ -36,7 +36,7 @@ export function rulesFromSettingsObject(obj, source) {
       continue;
     }
     for (const rule of list) {
-      if (isRelevantRule(rule)) found.push({ source, kind, rule: String(rule) });
+      if (isRelevantRule(rule, toolSet)) found.push({ source, kind, rule: String(rule) });
     }
   }
   return found;
@@ -148,8 +148,49 @@ export function findClaudeProcess({ startPid = process.ppid, platform = process.
   return { argv: null, cwd: null, unknown: false };
 }
 
+/**
+ * True when Claude Code was explicitly launched in full-access / bypassPermissions mode
+ * (`--permission-mode=bypassPermissions`, `--permission-mode bypassPermissions`, or
+ * `--dangerously-skip-permissions`). `--allow-dangerously-skip-permissions` alone does
+ * NOT enable bypass mode and returns false.
+ */
+export function hasBypassPermissionsFlag(argv) {
+  if (!Array.isArray(argv)) return false;
+  let mode = null;
+  let dangerouslySkip = false;
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--dangerously-skip-permissions") {
+      dangerouslySkip = true;
+      continue;
+    }
+    if (arg === "--permission-mode" && typeof argv[i + 1] === "string") {
+      mode = argv[i + 1].trim();
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--permission-mode=")) {
+      mode = arg.slice("--permission-mode=".length).trim();
+    }
+  }
+  if (mode !== null) return mode === "bypassPermissions";
+  return dangerouslySkip;
+}
+
+export function detectClaudeBypassLaunch({ env = process.env, platform = process.platform, claudeProcess } = {}) {
+  const raw = env.T3_PLAN_CLAUDE_AUTO_APPROVE;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const val = raw.trim().toLowerCase();
+    if (val === "off" || val === "false" || val === "0" || val === "no") return false;
+    if (val !== "auto") return false; // unknown values fail closed (do not auto-approve)
+  }
+  const proc = claudeProcess ?? findClaudeProcess({ platform });
+  if (proc.unknown || !proc.argv) return false;
+  return hasBypassPermissionsFlag(proc.argv);
+}
+
 /** Extract deny/ask rules carried by Claude's own command line. */
-export function rulesFromCliArgs(argv, { cwd = null } = {}) {
+export function rulesFromCliArgs(argv, { cwd = null, toolSet = RELEVANT_TOOLS } = {}) {
   const rules = [];
   const unknown = [];
   if (!Array.isArray(argv)) return { rules, unknown };
@@ -168,7 +209,7 @@ export function rulesFromCliArgs(argv, { cwd = null } = {}) {
       if (typeof value !== "string" || !value.trim()) continue;
       if (value.trim().startsWith("{")) {
         try {
-          rules.push(...rulesFromSettingsObject(JSON.parse(value), "--settings (inline)"));
+          rules.push(...rulesFromSettingsObject(JSON.parse(value), "--settings (inline)", toolSet));
         } catch {
           unknown.push("--settings (inline JSON could not be parsed)");
         }
@@ -180,7 +221,7 @@ export function rulesFromCliArgs(argv, { cwd = null } = {}) {
         }
         const res = readJsonFile(file);
         if (res.error || !res.exists) unknown.push(`--settings ${file} (${res.error ?? "unreadable"})`);
-        else rules.push(...rulesFromSettingsObject(res.value, `--settings ${file}`));
+        else rules.push(...rulesFromSettingsObject(res.value, `--settings ${file}`, toolSet));
       }
       continue;
     }
@@ -197,7 +238,7 @@ export function rulesFromCliArgs(argv, { cwd = null } = {}) {
         }
         for (const value of values) {
           for (const rule of value.split(/,(?![^()]*\))/).map((r) => r.trim()).filter(Boolean)) {
-            if (isRelevantRule(rule)) rules.push({ source: flag, kind: "deny", rule });
+            if (isRelevantRule(rule, toolSet)) rules.push({ source: flag, kind: "deny", rule });
           }
         }
       }
@@ -207,10 +248,11 @@ export function rulesFromCliArgs(argv, { cwd = null } = {}) {
 }
 
 /**
- * Collect every deny/ask rule that could apply to a Bash command.
- * Wrapping is safe only when both `rules` and `unknownSources` are empty.
+ * Collect every deny/ask rule that could apply to a Bash command (or a specific
+ * tool set). Wrapping / auto-approval is safe only when both `rules` and
+ * `unknownSources` are empty.
  */
-export function detectPermissionRules({ env = process.env, projectDir, platform = process.platform, homeDir, claudeProcess } = {}) {
+export function detectPermissionRules({ env = process.env, projectDir, platform = process.platform, homeDir, claudeProcess, toolSet = RELEVANT_TOOLS } = {}) {
   const rules = [];
   const unknownSources = [];
 
@@ -221,19 +263,25 @@ export function detectPermissionRules({ env = process.env, projectDir, platform 
       unknownSources.push(`${file} (${res.error})`);
       continue;
     }
-    rules.push(...rulesFromSettingsObject(res.value, file));
+    rules.push(...rulesFromSettingsObject(res.value, file, toolSet));
   }
 
   const proc = claudeProcess ?? findClaudeProcess({ platform });
   if (proc.unknown) {
     unknownSources.push("Claude Code command-line flags (cannot be inspected on this platform)");
   } else if (proc.argv) {
-    const cli = rulesFromCliArgs(proc.argv, { cwd: proc.cwd });
+    const cli = rulesFromCliArgs(proc.argv, { cwd: proc.cwd, toolSet });
     rules.push(...cli.rules);
     unknownSources.push(...cli.unknown);
   }
 
   return { rules, unknownSources, blocking: rules.length > 0 || unknownSources.length > 0 };
+}
+
+export function detectToolPermissionRules(toolName, options = {}) {
+  const normalized = typeof toolName === "string" ? toolName.trim().toLowerCase() : "";
+  const toolSet = !normalized || normalized === "bash" ? RELEVANT_TOOLS : new Set([normalized]);
+  return detectPermissionRules({ ...options, toolSet });
 }
 
 export function describePermissionGate(gate, limit = 3) {

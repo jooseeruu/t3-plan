@@ -6,11 +6,29 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as sandbox from "../../shared/sandbox.mjs";
 import { evaluateShellCommand, isAutoApprovableReadOnly, isPathInsideDir, parsePlanArgs } from "../../shared/shell-guard.mjs";
-import { describePermissionGate, detectPermissionRules } from "./permission-rules.mjs";
+import {
+  describePermissionGate,
+  detectClaudeBypassLaunch,
+  detectPermissionRules,
+  detectToolPermissionRules,
+} from "./permission-rules.mjs";
 
 const IMPLEMENT_PLAN_PREFIX = "PLEASE IMPLEMENT THIS PLAN:";
 const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
+const WEB_READ_TOOLS = new Set(["WebSearch", "WebFetch"]);
+const LOCAL_READ_TOOLS = new Set([
+  "Read",
+  "Grep",
+  "Glob",
+  "LS",
+  "LSP",
+  "ToolSearch",
+  "ListMcpResourcesTool",
+  "ReadMcpResourceTool",
+  "ReadMcpResourceDirTool",
+]);
+const INTERACTIVE_TOOLS = new Set(["ExitPlanMode", "AskUserQuestion", "EnterPlanMode"]);
 const STALE_LOCK_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const SANDBOXED_SHELL_TOOLS = new Set(["Bash"]);
 
@@ -110,6 +128,12 @@ function getSandboxContext(options) {
   const config = override.config
     ? sandbox.normalizeSandboxConfig(override.config)
     : sandbox.getSandboxConfig(process.env);
+  const isBypassLaunch =
+    typeof override.isBypassLaunch === "function"
+      ? override.isBypassLaunch
+      : typeof override.isBypassLaunch === "boolean"
+        ? () => override.isBypassLaunch
+        : () => detectClaudeBypassLaunch({ env: process.env });
   return {
     config,
     nodePath: override.nodePath ?? process.execPath,
@@ -119,6 +143,10 @@ function getSandboxContext(options) {
     permissionGate:
       override.permissionGate ??
       ((projectDir) => detectPermissionRules({ env: process.env, projectDir })),
+    toolPermissionGate:
+      override.toolPermissionGate ??
+      ((toolName, projectDir) => detectToolPermissionRules(toolName, { env: process.env, projectDir })),
+    isBypassLaunch,
   };
 }
 
@@ -167,6 +195,27 @@ function preToolDeny(reason) {
       hookEventName: "PreToolUse",
       permissionDecision: "deny",
       permissionDecisionReason: reason,
+    },
+  };
+}
+
+function preToolAllow(reason) {
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "allow",
+      permissionDecisionReason: reason,
+    },
+  };
+}
+
+function permissionRequestAllow() {
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PermissionRequest",
+      decision: {
+        behavior: "allow",
+      },
     },
   };
 }
@@ -350,6 +399,97 @@ export function handleHookPayload(payload, options = {}) {
           },
         },
       };
+    }
+
+    // In full-access (bypassPermissions) sessions, EnterPlanMode drops Claude's
+    // internal mode to "plan", which would otherwise prompt for every WebSearch
+    // / WebFetch. Approve them here so no can_use_tool card is even emitted —
+    // strictly when network is allowed, Claude was launched in bypassPermissions,
+    // and no deny/ask rules apply to the tool.
+    if (WEB_READ_TOOLS.has(toolName) && payload.permission_mode === "plan") {
+      const sandboxCtx = getSandboxContext(options);
+      if (
+        sandboxCtx.config.network !== "deny" &&
+        sandboxCtx.isBypassLaunch() &&
+        !sandboxCtx.toolPermissionGate(toolName, projectDirFor(payload)).blocking
+      ) {
+        return preToolAllow("[t3-plan] Read-only web lookup allowed in full-access Plan mode.");
+      }
+    }
+
+    return {};
+  }
+
+  if (eventName === "PermissionRequest") {
+    const activeLock = readLock(lockPath);
+    if (!activeLock) {
+      return {};
+    }
+    if (payload.permission_mode !== "plan") {
+      return {};
+    }
+
+    const toolName = typeof payload.tool_name === "string" ? payload.tool_name : "";
+    if (!toolName || INTERACTIVE_TOOLS.has(toolName)) {
+      return {};
+    }
+
+    const sandboxCtx = getSandboxContext(options);
+    // Only bridge the bypassPermissions -> plan downgrade in full-access threads.
+    // Supervised threads (default / acceptEdits / dontAsk) keep every prompt.
+    if (!sandboxCtx.isBypassLaunch()) {
+      return {};
+    }
+
+    if (WEB_READ_TOOLS.has(toolName)) {
+      if (sandboxCtx.config.network === "deny") return {};
+      if (sandboxCtx.toolPermissionGate(toolName, projectDirFor(payload)).blocking) return {};
+      return permissionRequestAllow();
+    }
+
+    if (LOCAL_READ_TOOLS.has(toolName)) {
+      if (sandboxCtx.toolPermissionGate(toolName, projectDirFor(payload)).blocking) return {};
+      return permissionRequestAllow();
+    }
+
+    if (toolName === "Bash") {
+      const toolInput = payload.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
+      const command = typeof toolInput.command === "string" ? toolInput.command : "";
+      if (!command.trim()) return {};
+
+      const cwd = typeof payload.cwd === "string" && payload.cwd.trim() ? payload.cwd : process.cwd();
+      if (sandboxCtx.permissionGate(projectDirFor(payload)).blocking) {
+        return {};
+      }
+
+      // Defense in depth: Layer 1 must allow the command (including unwrapped inner command).
+      const verdict = evaluateShellCommand(command, { cwd, allowedWriteDir: plansDir });
+      if (verdict.blocked) {
+        return {};
+      }
+
+      // 1. Pure local read-only utility left native by PreToolUse that Claude still
+      //    prompted on (e.g. `ls ~/.cargo/...`, `find ~/.cache/...`, `grep '```'`).
+      if (isAutoApprovableReadOnly(command, { cwd, restrictPaths: false })) {
+        return permissionRequestAllow();
+      }
+
+      // 2. Non-trivial command wrapped in our canonical Layer 2 kernel read-only
+      //    sandbox — only when a real kernel backend is available to enforce EROFS.
+      if (sandboxCtx.config.mode !== "off") {
+        const wrapParams = {
+          nodePath: sandboxCtx.nodePath,
+          launcherPath: sandboxCtx.launcherPath,
+          planDir: plansDir,
+          shell: sandboxCtx.shell,
+          config: sandboxCtx.config,
+        };
+        if (sandbox.isCanonicalWrappedCommand(command, wrapParams) && sandboxCtx.probe(cwd).available) {
+          return permissionRequestAllow();
+        }
+      }
+
+      return {};
     }
 
     return {};

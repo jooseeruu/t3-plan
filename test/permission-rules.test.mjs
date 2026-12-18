@@ -5,9 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import {
   describePermissionGate,
+  detectClaudeBypassLaunch,
   detectPermissionRules,
+  detectToolPermissionRules,
   findClaudeProcess,
   getSettingsCandidates,
+  hasBypassPermissionsFlag,
   isRelevantRule,
   rulesFromCliArgs,
   rulesFromSettingsObject,
@@ -141,4 +144,52 @@ test("findClaudeProcess walks the process ancestry", () => {
   assert.equal(findClaudeProcess({ startPid: 80, platform: "linux", readProcess }).argv[0], "node");
   assert.deepEqual(findClaudeProcess({ startPid: 70, platform: "linux", readProcess }), { argv: null, cwd: null, unknown: false });
   assert.equal(findClaudeProcess({ platform: "darwin" }).unknown, true);
+});
+
+test("hasBypassPermissionsFlag and detectClaudeBypassLaunch: strict detection and opt-out", () => {
+  assert.equal(hasBypassPermissionsFlag(["claude", "--permission-mode=bypassPermissions"]), true);
+  assert.equal(hasBypassPermissionsFlag(["claude", "--permission-mode", "bypassPermissions"]), true);
+  assert.equal(hasBypassPermissionsFlag(["claude", "--dangerously-skip-permissions"]), true);
+  assert.equal(
+    hasBypassPermissionsFlag(["claude", "--permission-mode=bypassPermissions", "--allow-dangerously-skip-permissions"]),
+    true,
+  );
+  // --allow-dangerously-skip-permissions alone does NOT activate bypass mode.
+  assert.equal(hasBypassPermissionsFlag(["claude", "--allow-dangerously-skip-permissions"]), false);
+  assert.equal(hasBypassPermissionsFlag(["claude", "--permission-mode=default", "--allow-dangerously-skip-permissions"]), false);
+  assert.equal(hasBypassPermissionsFlag(["claude", "--dangerously-skip-permissions", "--permission-mode=default"]), false);
+  assert.equal(hasBypassPermissionsFlag(["claude", "--permission-mode=acceptEdits"]), false);
+  assert.equal(hasBypassPermissionsFlag(null), false);
+
+  const bypassProc = { argv: ["/usr/bin/claude", "--permission-mode=bypassPermissions"], cwd: "/w", unknown: false };
+  const defaultProc = { argv: ["/usr/bin/claude", "--permission-mode=default"], cwd: "/w", unknown: false };
+  const unknownProc = { argv: null, cwd: null, unknown: true };
+
+  assert.equal(detectClaudeBypassLaunch({ env: {}, claudeProcess: bypassProc }), true);
+  assert.equal(detectClaudeBypassLaunch({ env: { T3_PLAN_CLAUDE_AUTO_APPROVE: "auto" }, claudeProcess: bypassProc }), true);
+  assert.equal(detectClaudeBypassLaunch({ env: { T3_PLAN_CLAUDE_AUTO_APPROVE: "off" }, claudeProcess: bypassProc }), false);
+  assert.equal(detectClaudeBypassLaunch({ env: { T3_PLAN_CLAUDE_AUTO_APPROVE: "typo" }, claudeProcess: bypassProc }), false);
+  assert.equal(detectClaudeBypassLaunch({ env: {}, claudeProcess: defaultProc }), false);
+  assert.equal(detectClaudeBypassLaunch({ env: {}, claudeProcess: unknownProc }), false);
+  assert.equal(detectClaudeBypassLaunch({ env: {}, claudeProcess: NO_CLAUDE }), false);
+});
+
+test("detectToolPermissionRules scopes deny/ask checks per tool without weakening Bash", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-plan-toolrules-")));
+  try {
+    const cfg = path.join(root, "cfg");
+    fs.mkdirSync(cfg, { recursive: true });
+    fs.writeFileSync(path.join(cfg, "settings.json"), JSON.stringify({ permissions: { ask: ["WebFetch(domain:example.com)"] } }));
+    const common = { env: { CLAUDE_CONFIG_DIR: cfg }, projectDir: root, platform: "freebsd", homeDir: root, claudeProcess: NO_CLAUDE };
+
+    assert.equal(detectToolPermissionRules("WebFetch", common).blocking, true);
+    assert.equal(detectToolPermissionRules("WebSearch", common).blocking, false);
+    assert.equal(detectToolPermissionRules("Bash", common).blocking, false);
+
+    // Wildcard rules block every tool.
+    fs.writeFileSync(path.join(cfg, "settings.json"), JSON.stringify({ permissions: { deny: ["Web*"] } }));
+    assert.equal(detectToolPermissionRules("WebSearch", common).blocking, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

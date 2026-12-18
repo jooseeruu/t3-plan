@@ -39,6 +39,7 @@ test("installClaudeHooks preserves existing settings & SessionStart, is idempote
   assert.deepEqual(installedTwice, installedOnce);
   assert.equal(installedTwice.hooks.UserPromptSubmit.length, 1);
   assert.equal(installedTwice.hooks.PreToolUse.length, 1);
+  assert.equal(installedTwice.hooks.PermissionRequest.length, 1);
   assert.equal(installedTwice.hooks.SessionEnd.length, 1);
 
   // Clean uninstall restores original structure

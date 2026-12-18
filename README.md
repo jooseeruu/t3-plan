@@ -133,7 +133,7 @@ Salida típica cuando todo está listo:
 [PASS] Claude slash command symlink: ~/.claude/commands/plan.md -> ~/t3-plan/claude/commands/plan.md
 [PASS] Claude hook script is executable: ~/t3-plan/claude/hooks/plan-guard.mjs
 [PASS] Claude settings.json is valid JSON
-[PASS] Claude settings.json contains UserPromptSubmit, PreToolUse, and SessionEnd hooks
+[PASS] Claude settings.json contains UserPromptSubmit, PreToolUse, PermissionRequest, and SessionEnd hooks
 [PASS] Existing SessionStart hook preserved in settings.json
 [PASS] Claude hook wraps Plan-mode Bash in the sandbox launcher (passthrough permissions)
 [PASS] OpenCode CLI: opencode v2.x
@@ -283,6 +283,7 @@ Antes de lanzar el comando, cada backend se comprueba al vuelo con los argumento
 | `T3_PLAN_SANDBOX_BACKEND` | `auto` \| `bwrap` \| `landlock` \| `seatbelt` | Fuerza un backend concreto. |
 | `T3_PLAN_SANDBOX_NET` | `allow` \| `deny` | `deny` corta la red (`bwrap --unshare-net`; Landlock bloquea TCP). Con `allow`, herramientas de consulta como `gh pr view` o `git ls-remote` siguen funcionando mientras la Capa 1 frena las mutaciones directas. |
 | `T3_PLAN_SANDBOX_PID` | `isolate` \| `host` | `host` deja visibles los procesos del equipo (útil si quieres inspeccionar un servidor local con `ps`). |
+| `T3_PLAN_CLAUDE_AUTO_APPROVE` | `auto` \| `off` | `auto`: solo en hilos de Claude lanzados en `full-access` (`--permission-mode=bypassPermissions`), evita tarjetas redundantes en modo Plan para búsquedas web, lecturas y comandos `Bash` ya protegidos por el sandbox de kernel (siempre que no existan reglas `deny`/`ask`). `off`: desactiva este puente y deja que Claude pida confirmación en modo Plan. |
 
 > [!WARNING]
 > **Fallo cerrado ante erratas:** si pones un valor no reconocido en cualquiera de estas variables, `t3-plan` nunca debilita el aislamiento; cae a la opción más restrictiva (`strict`, `deny`, `isolate`) y te avisa tanto en `/plan status` como en `doctor.sh`.
@@ -303,10 +304,11 @@ El evento `shell.hook("create.before")` de OpenCode no incluye `sessionID` y se 
 - En tiempo de ejecución, el *shim* compara `OPENCODE_SESSION_ID` contra las sesiones en modo Plan: esas (y sus subagentes) pasan por el sandbox; cualquier otra sesión hace `exec` directo al shell real. Los entornos remotos se dejan intactos.
 
 #### Claude Code (`claude/hooks/plan-guard.mjs` y `claude/hooks/permission-rules.mjs`)
-El hook `PreToolUse` reescribe el comando de `Bash` hacia el lanzador usando `updatedInput` y **sin emitir `permissionDecision`**, de modo que sigue mandando el flujo de permisos de Claude y T3 Code. Como Claude evalúa las reglas sobre el comando ya reescrito, `t3-plan` resuelve tres puntos clave:
-1. **Tus reglas de permisos nunca se debilitan:** si existe cualquier regla `deny` o `ask` aplicable a `Bash` (en settings de usuario, proyecto o directorios padre, local, gestionados o en los flags `--settings`/`--disallowedTools` del proceso `claude`), el hook no reescribe el comando y deja actuar a Claude de forma nativa (la Capa 1 sigue aplicando; en `strict` se rechaza). Los ficheros de settings ilegibles se tratan de forma conservadora como si pudieran contener reglas, y `/plan status` te avisa cuando ocurre.
-2. **Las utilidades puras de solo lectura se dejan nativas:** un escáner consciente de comillas (`scanAutoReadOnly`) reconoce comandos compuestos únicamente por utilidades locales incapaces de escribir o ejecutar otros programas (`ls`, `cat`, `rg`, `grep` con expresiones regulares entrecomilladas, `find`/`fd` sin `-exec`, `git status/log/diff/show/branch`, `sed -n 'N,Mp'`, redirecciones a `/dev/null` antes de `;` o `|`, etc.) mientras rechaza cualquier expansión entre comillas (`$(...)`, `` `...` ``, `$VAR`) o redirección real. Así Claude sigue auto-aprobándolos en modo Plan sin acribillarte a tarjetas de confirmación, mientras que scripts, `make`, tests o binarios sí pasan al sandbox.
-3. **En las tarjetas de aprobación verás el lanzador:** cuando Claude te pida permiso para un script o herramienta envuelta, verás `node …/plan-sandbox-exec.mjs --plan-dir … -c '<tu comando>'`. El hook reconoce su propia forma canónica para no envolverlo dos veces.
+El hook `PreToolUse` reescribe los comandos no triviales de `Bash` hacia el lanzador usando `updatedInput` y sin `permissionDecision`. Además, como `EnterPlanMode` baja el modo interno de Claude de `bypassPermissions` a `plan` (lo que incluso en hilos `full-access` dispararía tarjetas por cada `WebSearch`, lectura bajo `~/` o `python3`/`cargo tree` encerrado en el sandbox), `t3-plan` registra también un hook `PermissionRequest` con cuatro reglas estrictas:
+1. **Tus reglas de permisos nunca se debilitan:** si existe cualquier regla `deny` o `ask` aplicable a `Bash` (o a la herramienta concreta en el caso de `WebSearch`/`WebFetch`/`Read`…) en settings de usuario, proyecto o directorios padre, local, gestionados o en los flags `--settings`/`--disallowedTools` del proceso `claude`, el hook no reescribe ni auto-aprueba nada y deja actuar a Claude de forma nativa (la Capa 1 sigue aplicando; en `strict` se rechaza). Los ficheros de settings ilegibles se tratan de forma conservadora como si pudieran contener reglas, y `/plan status` te avisa cuando ocurre.
+2. **Las utilidades puras de solo lectura se dejan nativas:** un escáner consciente de comillas (`scanAutoReadOnly`) reconoce comandos compuestos únicamente por utilidades locales incapaces de escribir o ejecutar otros programas (`ls`, `cat`, `rg`, `grep` con expresiones regulares entrecomilladas, `find`/`fd` sin `-exec`, `git status/log/diff/show/branch`, `sed -n 'N,Mp'`, redirecciones a `/dev/null` antes de `;` o `|`, etc.) mientras rechaza cualquier expansión entre comillas (`$(...)`, `` `...` ``, `$VAR`) o redirección real. Así corren de forma nativa sin sobrecoste de sandbox, mientras que scripts, `make`, `python3`, tests o binarios pasan a la Capa 2.
+3. **Cero tarjetas innecesarias solo en hilos `full-access`:** únicamente cuando Claude se lanzó explícitamente con `--permission-mode=bypassPermissions` o `--dangerously-skip-permissions` (nunca en hilos supervisados, ni si `T3_PLAN_CLAUDE_AUTO_APPROVE=off`, ni si hay reglas `deny`/`ask`), `PreToolUse` aprueba `WebSearch`/`WebFetch` (salvo si `T3_PLAN_SANDBOX_NET=deny`) y `PermissionRequest` aprueba comandos `Bash` **solo si** son utilidades puras de solo lectura o están en su forma canónica envuelta con un backend real de kernel verificado. `ExitPlanMode`, `AskUserQuestion`, escrituras fuera de `~/.claude/plans` y herramientas MCP **nunca** se auto-aprueban.
+4. **En hilos supervisados verás el lanzador:** cuando un hilo sin `full-access` pida permiso para un script o herramienta envuelta, la tarjeta mostrará `node …/plan-sandbox-exec.mjs --plan-dir … -c '<tu comando>'`. El hook reconoce su propia forma canónica para no envolverlo dos veces.
 
 Además, como cada comando envuelto corre en un subshell aislado, un `cd carpeta` suelto en una llamada de `Bash` no persiste a la siguiente durante `/plan`; usa `cd carpeta && comando` o rutas absolutas.
 
@@ -319,7 +321,7 @@ Además, como cada comando envuelto corre en un subshell aislado, un `cd carpeta
 - **Cero parches a binarios:** nunca toca binarios de T3 Code, Claude Code ni OpenCode, ni modifica `opencode.jsonc` / `cli.json`.
 - **Fusión segura en `~/.claude/settings.json`:** [`scripts/claude-settings.mjs`](scripts/claude-settings.mjs) crea una copia de seguridad inicial (`settings.json.t3-plan.bak`), escribe de forma atómica, respeta todas tus claves y hooks previos (`env`, `permissions`, `language`, `SessionStart`…) y al desinstalar elimina solo sus propias entradas.
 - **Cero interferencia fuera de `/plan`:** las sesiones que no activan `/plan` reciben un *no-op* inmediato (`{}` en Claude; retorno temprano en OpenCode).
-- **Sin escalada de privilegios:** los hooks nunca devuelven `allow`, nunca debilitan reglas del usuario y nunca abren permisos de escritura donde antes no los había; el lanzador rechaza directorios de plan que sean `/` o contengan tu `$HOME`.
+- **Sin escalada de privilegios:** los hooks nunca debilitan reglas `deny`/`ask` del usuario, nunca auto-aprueban nada en hilos supervisados (sin `--permission-mode=bypassPermissions`), nunca auto-aprueban comandos `Bash` no triviales sin sandbox de kernel verificado ni herramientas interactivas/MCP, y nunca abren permisos de escritura donde antes no los había; el lanzador rechaza directorios de plan que sean `/` o contengan tu `$HOME`.
 
 #### Limitaciones conocidas (sin letra pequeña)
 - Con `T3_PLAN_SANDBOX_NET=allow` (valor por defecto), un script indirecto podría hacer un `POST` HTTP; la Capa 1 solo frena mutaciones de red directas (`git push`, `gh pr create`, `curl -X POST`…). Si quieres aislamiento total de red, pon `T3_PLAN_SANDBOX_NET=deny`.
@@ -336,12 +338,12 @@ Además, como cada comando envuelto corre en un subshell aislado, un `cd carpeta
 npm test
 ```
 
-Ejecuta **43 pruebas** con el runner nativo de Node (`node --test`), incluyendo pruebas reales contra el kernel (con `bubblewrap` y con el helper de Landlock compilado al vuelo si hay compilador de C):
+Ejecuta **46 pruebas** con el runner nativo de Node (`node --test`), incluyendo pruebas reales contra el kernel (con `bubblewrap` y con el helper de Landlock compilado al vuelo si hay compilador de C):
 
 - Bloqueo real de escrituras indirectas desde scripts, Python, Node.js y `make`.
 - Escritura permitida en el directorio del plan y `/tmp` efímero limpio tras cada comando.
 - Enmascarado de sockets de contenedores, aislamiento de PIDs y de red (`--net deny`), cierre completo del árbol de procesos con `SIGTERM` y fallo cerrado en modo `strict`.
-- Ciclo completo del hook de Claude (bloqueo multiturno, desbloqueo por tarjeta **Implement Plan**, compuerta de reglas `deny`/`ask`, clasificador de solo lectura consciente de comillas) y router por sesión de OpenCode con sesiones `plan` y `build` simultáneas.
+- Ciclo completo de los hooks de Claude (bloqueo multiturno, desbloqueo por tarjeta **Implement Plan**, compuerta de reglas `deny`/`ask` por herramienta, `PermissionRequest` en hilos `full-access` frente a supervisados, clasificador de solo lectura consciente de comillas) y router por sesión de OpenCode con sesiones `plan` y `build` simultáneas.
 
 </details>
 

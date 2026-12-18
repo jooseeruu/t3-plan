@@ -431,3 +431,122 @@ test("Claude hook Layer 2 end-to-end: the rewritten command, run like Claude's B
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("Claude hook PermissionRequest & full-access Plan mode: eliminates prompts safely without weakening supervised mode or rules", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "t3-plan-claude-permreq-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const plansDir = path.join(tmpRoot, "plans");
+  const repoDir = path.join(tmpRoot, "repo");
+  fs.mkdirSync(plansDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const fullConfig = (overrides = {}) => ({ mode: "auto", backend: "auto", network: "allow", pidNamespace: "isolate", ...overrides });
+  const ALLOW_TOOL_GATE = () => ({ rules: [], unknownSources: [], blocking: false });
+  const makeOpts = (sandboxOverrides = {}) => ({
+    stateDir,
+    plansDir,
+    now: 1_700_000_000_000,
+    sandbox: {
+      ...SANDBOX_DEFAULTS,
+      isBypassLaunch: true,
+      toolPermissionGate: ALLOW_TOOL_GATE,
+      ...sandboxOverrides,
+    },
+  });
+
+  const permReq = (toolName, toolInput, opts, extra = {}) =>
+    handleHookPayload(
+      {
+        hook_event_name: "PermissionRequest",
+        session_id: "s-pr",
+        permission_mode: extra.permission_mode ?? "plan",
+        tool_name: toolName,
+        tool_input: toolInput,
+        cwd: repoDir,
+      },
+      opts,
+    );
+
+  const pre = (toolName, toolInput, opts, extra = {}) =>
+    handleHookPayload(
+      {
+        hook_event_name: "PreToolUse",
+        session_id: "s-pr",
+        permission_mode: extra.permission_mode ?? "plan",
+        tool_name: toolName,
+        tool_input: toolInput,
+        cwd: repoDir,
+      },
+      opts,
+    );
+
+  try {
+    const wrappedPython = buildClaudeWrappedCommand({
+      ...SANDBOX_DEFAULTS,
+      config: fullConfig(),
+      planDir: plansDir,
+      command: "python3 -I -c 'names={0:\"custom\"}; print(names)'",
+    });
+
+    // 1. Outside /plan: zero interference even in full-access.
+    assert.deepEqual(permReq("Bash", { command: wrappedPython }, makeOpts()), {});
+    assert.deepEqual(pre("WebSearch", { query: "rust" }, makeOpts()), {});
+
+    // Enter /plan mode.
+    handleHookPayload({ hook_event_name: "UserPromptSubmit", session_id: "s-pr", prompt: "/plan", cwd: repoDir }, makeOpts());
+
+    // 2. Supervised thread (isBypassLaunch=false): NEVER auto-approves anything.
+    const supervised = makeOpts({ isBypassLaunch: false });
+    assert.deepEqual(permReq("Bash", { command: wrappedPython }, supervised), {});
+    assert.deepEqual(permReq("Bash", { command: "ls ~/.cargo/bin" }, supervised), {});
+    assert.deepEqual(permReq("WebSearch", { query: "rust" }, supervised), {});
+    assert.deepEqual(permReq("Read", { file_path: "/home/u/.cargo/config.toml" }, supervised), {});
+    assert.deepEqual(pre("WebSearch", { query: "rust" }, supervised), {});
+    assert.deepEqual(pre("WebFetch", { url: "https://example.com" }, supervised), {});
+
+    // 3. Full-access + plan mode: PreToolUse silently approves WebSearch/WebFetch (respecting net=deny and rules).
+    assert.equal(pre("WebSearch", { query: "leptos" }, makeOpts()).hookSpecificOutput.permissionDecision, "allow");
+    assert.equal(pre("WebFetch", { url: "https://example.com" }, makeOpts()).hookSpecificOutput.permissionDecision, "allow");
+    assert.deepEqual(pre("WebSearch", { query: "leptos" }, makeOpts({ config: { network: "deny" } })), {});
+    assert.deepEqual(pre("WebFetch", { url: "https://example.com" }, makeOpts({ toolPermissionGate: BLOCKING_GATE })), {});
+    assert.deepEqual(pre("WebSearch", { query: "leptos" }, makeOpts(), { permission_mode: "default" }), {});
+
+    // 4. Full-access + plan mode: PermissionRequest approves canonical sandboxed Bash and pure read-only Bash.
+    const allowExpected = { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } };
+    assert.deepEqual(permReq("Bash", { command: wrappedPython }, makeOpts()), allowExpected);
+    assert.deepEqual(permReq("Bash", { command: "ls ~/.cargo/registry/src/*/ | grep -E '^leptos'" }, makeOpts()), allowExpected);
+    assert.deepEqual(permReq("Bash", { command: "grep -rn '```' src --include=*.rs | wc -l" }, makeOpts()), allowExpected);
+    assert.deepEqual(permReq("Read", { file_path: "/home/u/.cargo/config.toml" }, makeOpts()), allowExpected);
+    assert.deepEqual(permReq("WebSearch", { query: "rust" }, makeOpts()), allowExpected);
+    assert.deepEqual(permReq("WebFetch", { url: "https://example.com" }, makeOpts()), allowExpected);
+
+    // 5. Security boundaries: NEVER auto-approve interactive, mutating, MCP, unsandboxed, gated, or net=deny calls.
+    for (const forbidden of ["ExitPlanMode", "AskUserQuestion", "EnterPlanMode", "Write", "Edit", "MultiEdit", "NotebookEdit", "PowerShell", "Agent", "mcp__github__create_issue"]) {
+      assert.deepEqual(permReq(forbidden, {}, makeOpts()), {}, `must never auto-approve ${forbidden}`);
+    }
+    // Unsandboxed non-read-only Bash (e.g. when sandbox=off or before wrapping) must NEVER be auto-approved.
+    assert.deepEqual(permReq("Bash", { command: "python3 helper.py" }, makeOpts()), {});
+    assert.deepEqual(permReq("Bash", { command: "./build.sh" }, makeOpts()), {});
+    // Canonical wrapped Bash when backend probe says unavailable or mode=off must NEVER be auto-approved.
+    const noBackend = () => ({ available: false, backend: "none", attempts: [] });
+    assert.deepEqual(permReq("Bash", { command: wrappedPython }, makeOpts({ probe: noBackend })), {});
+    assert.deepEqual(permReq("Bash", { command: wrappedPython }, makeOpts({ config: { mode: "off" } })), {});
+    // Forged canonical wrapper with repoDir as planDir must NOT be auto-approved.
+    const forged = buildClaudeWrappedCommand({ ...SANDBOX_DEFAULTS, config: fullConfig(), planDir: repoDir, command: "make" });
+    assert.deepEqual(permReq("Bash", { command: forged }, makeOpts()), {});
+    // Canonical wrapper carrying a Layer-1-blocked command must NOT be auto-approved.
+    const wrappedPush = buildClaudeWrappedCommand({ ...SANDBOX_DEFAULTS, config: fullConfig(), planDir: plansDir, command: "git push" });
+    assert.deepEqual(permReq("Bash", { command: wrappedPush }, makeOpts()), {});
+    // Any deny/ask permission rule blocks auto-approval.
+    assert.deepEqual(permReq("Bash", { command: wrappedPython }, makeOpts({ permissionGate: BLOCKING_GATE })), {});
+    assert.deepEqual(permReq("Bash", { command: "ls ~/.cargo/bin" }, makeOpts({ permissionGate: BLOCKING_GATE })), {});
+    assert.deepEqual(permReq("Read", { file_path: "/etc/hosts" }, makeOpts({ toolPermissionGate: BLOCKING_GATE })), {});
+    // Network=deny blocks WebSearch/WebFetch auto-approval.
+    assert.deepEqual(permReq("WebSearch", { query: "rust" }, makeOpts({ config: { network: "deny" } })), {});
+    assert.deepEqual(permReq("WebFetch", { url: "https://example.com" }, makeOpts({ config: { network: "deny" } })), {});
+    // Non-plan permission_mode is untouched.
+    assert.deepEqual(permReq("Bash", { command: wrappedPython }, makeOpts(), { permission_mode: "bypassPermissions" }), {});
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

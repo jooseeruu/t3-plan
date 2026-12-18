@@ -4,8 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const MANAGED_EVENTS = ["UserPromptSubmit", "PreToolUse", "SessionEnd"];
-const PRE_TOOL_USE_MATCHER = "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell";
+const MANAGED_EVENTS = ["UserPromptSubmit", "PreToolUse", "PermissionRequest", "SessionEnd"];
+const PRE_TOOL_USE_MATCHER = "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|WebSearch|WebFetch";
+const PERMISSION_REQUEST_MATCHER =
+  "Bash|WebSearch|WebFetch|Read|Grep|Glob|LS|LSP|ToolSearch|ListMcpResourcesTool|ReadMcpResourceTool|ReadMcpResourceDirTool";
 const HOOK_MARKER = "claude/hooks/plan-guard.mjs";
 
 function cloneJson(value) {
@@ -75,6 +77,10 @@ export function installClaudeHooks(settingsObj, hookScriptPath) {
       matcher: PRE_TOOL_USE_MATCHER,
       hooks: [{ type: "command", command }],
     },
+    PermissionRequest: {
+      matcher: PERMISSION_REQUEST_MATCHER,
+      hooks: [{ type: "command", command }],
+    },
     SessionEnd: {
       hooks: [{ type: "command", command }],
     },
@@ -132,6 +138,9 @@ export function hasClaudeHooks(settingsObj, hookScriptPath = "") {
     return groups.some((group) => {
       if (!isPlainObject(group) || !Array.isArray(group.hooks)) return false;
       if (eventName === "PreToolUse" && group.matcher !== PRE_TOOL_USE_MATCHER) {
+        return false;
+      }
+      if (eventName === "PermissionRequest" && group.matcher !== PERMISSION_REQUEST_MATCHER) {
         return false;
       }
       return group.hooks.some((entry) => isManagedHookEntry(entry, hookScriptPath));
@@ -247,7 +256,7 @@ function runCli() {
     }
     const installed = hasClaudeHooks(data, hookPath);
     if (installed) {
-      process.stdout.write(`[ok] All 3 t3-plan hooks registered in ${settingsPath}\n`);
+      process.stdout.write(`[ok] All ${MANAGED_EVENTS.length} t3-plan hooks registered in ${settingsPath}\n`);
       process.exit(0);
     } else {
       process.stderr.write(`[fail] t3-plan hooks missing or incomplete in ${settingsPath}\n`);
