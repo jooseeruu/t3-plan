@@ -1,137 +1,396 @@
+<div align="center">
+
 # t3-plan
 
-Permanent, update-proof, provider-native `/plan` mode for **Claude Code** and **OpenCode** inside **T3 Code** (and compatible clients), with a **kernel-enforced read-only sandbox** for shell commands while planning.
+**Modo `/plan` permanente, nativo e inmune a actualizaciones para Claude Code y OpenCode en T3 Code — con sandbox de solo lectura a nivel de kernel.**
 
-## Why `t3-plan`?
+[![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
+[![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)](package.json)
+[![Cero dependencias](https://img.shields.io/badge/dependencias-0-brightgreen.svg)](package.json)
+[![Plataforma](https://img.shields.io/badge/plataforma-Linux%20%7C%20macOS%20%28exp.%29-informational.svg)](#auditoría-técnica-y-configuración)
+[![Proveedores](https://img.shields.io/badge/proveedores-Claude%20Code%20%2B%20OpenCode-6f42c1.svg)](#por-qué-existe-t3-plan)
 
-In T3 Code, Claude Code's built-in `/plan` command is hidden (`requires: { ink: true }`), and OpenCode only exposes `/plan` if a command or plugin registers it. `t3-plan` restores `/plan` cleanly using only native user-level configuration (symlinks + idempotent Claude hooks) so updates to **T3 Code**, **Claude Code**, or **OpenCode** never overwrite your setup.
+</div>
 
-Crucially, `t3-plan` preserves **each provider's own native planning workflow** instead of forcing one onto the other:
+---
 
-| Aspect | Claude Code (`claude/`) | OpenCode (`opencode/`) |
+### Contenido
+
+- [¿Por qué existe t3-plan?](#por-qué-existe-t3-plan)
+- [Instalación rápida](#instalación-rápida)
+- [Comandos disponibles](#comandos-disponibles)
+- [Ejemplos de uso real paso a paso](#ejemplos-de-uso-real-paso-a-paso)
+- [Defensa en dos capas](#defensa-en-dos-capas)
+- [Auditoría técnica y configuración](#auditoría-técnica-y-configuración)
+- [Actualizar y desinstalar](#actualizar-y-desinstalar)
+- [Contribuciones y feedback](#contribuciones-y-feedback)
+- [Licencia](#licencia)
+
+---
+
+## ¿Por qué existe t3-plan?
+
+Si usas **T3 Code** a diario, te habrás topado con esto enseguida:
+
+- En **Claude Code**, el `/plan` integrado desaparece dentro de T3 Code (exige `requires: { ink: true }`).
+- En **OpenCode**, `/plan` ni siquiera existe como comando de barra salvo que lo registre un plugin o una configuración de usuario.
+- Y si se te ocurre parchear binarios o editar ficheros internos, a la siguiente actualización de T3 Code, Claude u OpenCode es probable que tu parche ya no funcione.
+
+**`t3-plan` resuelve eso de raíz y para siempre.** Solo usa configuración nativa de usuario (enlaces simbólicos + hooks idempotentes de Claude + plugin V2 de OpenCode), sin tocar ni un solo binario.
+
+Pero lo más importante es que **no fuerza a los dos proveedores a encajar en el mismo esquema**: Claude Code y OpenCode planifican de formas distintas, y `t3-plan` respeta al 100 % el flujo nativo de cada uno.
+
+```mermaid
+flowchart LR
+    U["/plan tarea en T3 Code"] --> P{"Proveedor"}
+
+    subgraph Claude["Claude Code (flujo nativo)"]
+        direction TB
+        C1["Hook activa bloqueo de sesión"] --> C2["EnterPlanMode + exploración solo lectura"]
+        C2 --> C3["Escribe plan en ~/.claude/plans/slug.md"]
+        C3 --> C4["ExitPlanMode -> tarjeta Implement Plan"]
+        C4 --> C5["Salida: botón Implement Plan o /plan off"]
+    end
+
+    subgraph OpenCode["OpenCode (flujo nativo)"]
+        direction TB
+        O1["Plugin V2 guarda el agente previo"] --> O2["switchAgent al agente nativo plan"]
+        O2 --> O3["Debate en el chat (~/.opencode/plan solo si lo pides)"]
+        O3 --> O4["Salida: /plan off restaura el agente previo"]
+    end
+
+    P --> C1
+    P --> O1
+```
+
+| Aspecto | Claude Code (`claude/`) | OpenCode (`opencode/`) |
 | :--- | :--- | :--- |
-| Entry mechanism | `~/.claude/commands/plan.md` + `plan-guard.mjs` hook | OpenCode V2 server plugin (`~/.config/opencode/plugins/t3-plan.js`) |
-| Native planning workflow | `EnterPlanMode` → read-only exploration → `~/.claude/plans/<slug>.md` → `ExitPlanMode` | Switches natively to built-in `plan` agent (`switchAgent`) → chat-first planning |
-| Plan file behavior | Always writes `~/.claude/plans/*.md` and renders T3 Code's proposed-plan card | Discusses in chat by default; writes `~/.opencode/plan/*` only if explicitly asked |
-| Multi-turn read-only guard | `PreToolUse` + `UserPromptSubmit` hooks active **only** in `/plan` sessions | `permission.hook("evaluate")` + `tool.hook("execute.before")` on `plan` sessions & child subagents |
-| Kernel sandbox integration | `PreToolUse` rewrites the Bash command into the sandbox launcher (passthrough permissions) | `shell.hook("create.before")` swaps the shell for a same-name shim; the command text is never touched |
-| Exiting Plan mode | `/plan off [instructions]`, `/plan exit [instructions]`, or T3 Code's **Implement Plan** button | `/plan off [instructions]` or `/plan exit [instructions]` (restores previous agent, e.g. `build`) |
+| **Integración** | `~/.claude/commands/plan.md` + hook `plan-guard.mjs` | Plugin de servidor V2 (`~/.config/opencode/plugins/t3-plan.js`) |
+| **Flujo de planificación** | `EnterPlanMode` → exploración en solo lectura → `~/.claude/plans/<slug>.md` → `ExitPlanMode` | Cambia de forma nativa al agente integrado `plan` (`switchAgent`) → conversación en el chat |
+| **Fichero de plan** | Siempre escribe en `~/.claude/plans/*.md` y muestra la tarjeta nativa de T3 Code | Planifica en el chat por defecto; solo escribe en `~/.opencode/plan/*` si se lo pides |
+| **Bloqueo multiturno** | Hooks `PreToolUse` + `UserPromptSubmit` activos **solo** en sesiones con `/plan` | `permission.hook("evaluate")` + `tool.hook("execute.before")` en sesiones `plan` y sus subagentes |
+| **Sandbox de kernel** | `PreToolUse` envuelve los comandos no triviales en el lanzador (sin alterar tus permisos) | `shell.hook("create.before")` redirige por sesión mediante un *shim* sin tocar el texto del comando |
+| **Cómo salir** | `/plan off [instrucciones]`, `/plan exit [instrucciones]` o el botón **Implement Plan** | `/plan off [instrucciones]` o `/plan exit [instrucciones]` (vuelve a `build` o al agente anterior) |
 
-## Commands
+---
 
-- `/plan` — Enter Plan mode using the current conversation context.
-- `/plan <task>` — Enter Plan mode for `<task>` using the provider's native planning workflow.
-- `/plan status` — Report whether Plan mode is active, the native plan directory, and the kernel sandbox state.
-- `/plan off` (or `/plan exit`) — Leave Plan mode and wait for instructions.
-- `/plan off <instructions>` (or `/plan exit <instructions>`) — Leave Plan mode and immediately run `<instructions>`.
+## Instalación rápida
 
-On Claude Code inside T3 Code, clicking the **Implement Plan** button on the native proposed-plan card (`PLEASE IMPLEMENT THIS PLAN:`) also exits Plan mode automatically.
+### Requisitos
 
-## Two-layer read-only enforcement
-
-While `/plan` is active, every shell command passes two independent layers:
-
-1. **Layer 1 — static guard** ([`shared/shell-guard.mjs`](shared/shell-guard.mjs)). Instantly rejects obvious mutations with a readable reason: `rm`/`mv`/`cp`, `sed -i`, output redirections outside the plan directory, mutating `git`/`npm`/`pip`/`cargo`/`gh` subcommands, inline `python -c`/`node -e` writes, and network mutations such as `git push` or `gh pr create` that a filesystem sandbox alone cannot stop.
-2. **Layer 2 — kernel read-only sandbox** ([`shared/sandbox.mjs`](shared/sandbox.mjs), [`scripts/plan-sandbox-exec.mjs`](scripts/plan-sandbox-exec.mjs)). Commands that pass Layer 1 run inside a sandbox enforced by the kernel, so **indirect** writes — scripts, Makefiles, test runners, compiled binaries, obfuscated one-liners — fail with `EROFS`/`EACCES` instead of touching your files.
-
-Inside the sandbox:
-
-- The whole host filesystem is **read-only**, including separate mounts (`/home`, `/mnt/*`, `/run/user/$UID`, …).
-- Only the provider's plan directory (`~/.claude/plans` or `~/.opencode/plan`, when it exists) and an **ephemeral** `/tmp` are writable. `TMPDIR=/tmp`. Nothing written to that `/tmp` survives the command.
-- Host `/tmp` content is hidden, except the working directory (re-exposed read-only when it lives under `/tmp`) and the plan directory.
-- Unix sockets of container engines (Docker, Podman, containerd, BuildKit, CRI-O, and any `DOCKER_HOST`/`CONTAINER_HOST` unix socket) are masked: a read-only mount does not stop `connect()`, and those daemons could write anywhere on your behalf.
-- By default the command gets its own PID and IPC namespaces (it cannot see or signal host processes) and runs in a new session (no terminal injection). `--die-with-parent` guarantees nothing outlives the command.
-
-### Backends
-
-| Backend | Platform | Notes |
-| :--- | :--- | :--- |
-| **bubblewrap** (`bwrap`) | Linux, primary | Needs unprivileged user namespaces. Install: `dnf install bubblewrap` / `apt install bubblewrap` / `pacman -S bubblewrap`. |
-| **Landlock** helper | Linux fallback | [`sandbox/linux/t3-plan-landlock.c`](sandbox/linux/t3-plan-landlock.c), compiled by `install.sh` into `~/.cache/t3-plan/bin/` when a C compiler exists. Works without user namespaces (e.g. containers). Uses a private temporary `TMPDIR` that is deleted afterwards and scopes signals to the sandbox (ABI ≥ 6). Limitations: cannot block metadata changes (`chmod`, `utime`) and cannot mask daemon sockets. |
-| **Seatbelt** (`sandbox-exec`) | macOS | **Experimental — not yet validated on real macOS hardware.** Denies `file-write*` except the plan directory and a private `TMPDIR`. |
-
-Each backend is probed with the exact arguments of the real command before it runs, so a backend that cannot start falls through to the next one rather than failing mid-command. Measured overhead on the development machine: about 45–50 ms per sandboxed command (Node.js launcher start-up plus the probe), negligible next to model latency.
-
-### Policy (environment variables)
-
-| Variable | Values (default first) | Meaning |
-| :--- | :--- | :--- |
-| `T3_PLAN_SANDBOX` | `auto` \| `strict` \| `off` | `auto`: best available backend, falling back to Layer 1 only (with a visible notice) when none works. `strict`: fail closed — Plan-mode shell commands that need the sandbox are refused if it cannot be applied (read-only utilities never need it). `off`: Layer 1 only. |
-| `T3_PLAN_SANDBOX_BACKEND` | `auto` \| `bwrap` \| `landlock` \| `seatbelt` | Force one backend. |
-| `T3_PLAN_SANDBOX_NET` | `allow` \| `deny` | `deny` isolates the network (`bwrap --unshare-net`; Landlock blocks TCP only). With `allow`, read-only network tools (`gh pr view`, `git ls-remote`) keep working while Layer 1 blocks the obvious network mutations. |
-| `T3_PLAN_SANDBOX_PID` | `isolate` \| `host` | `host` keeps host processes visible (e.g. to inspect a dev server with `ps`). |
-
-Unrecognised values never weaken the sandbox: they fall back to the most restrictive option (`strict`, `deny`, `isolate`) and are reported by `/plan status` and `doctor.sh`.
-
-Set them where each provider reads its environment: for Claude Code, the `env` block of `~/.claude/settings.json` (or your shell); for OpenCode, the environment of the OpenCode server/service (restart the service to apply a change, since the plugin reads the policy when it loads).
-
-### How each provider is integrated
-
-**OpenCode.** OpenCode's `shell.hook("create.before")` event carries no session ID, so while any session is in Plan mode the plugin swaps the shell for a generated shim in `~/.cache/t3-plan/opencode-shells/` that has **the same basename as your real shell** (`bash`, `zsh`, …). OpenCode therefore builds identical arguments and parses the command for its permission rules with the identical grammar, and the command text shown in T3 Code is untouched. At runtime the shim compares `OPENCODE_SESSION_ID` with the Plan sessions: Plan sessions (and child subagents) go through the sandbox, every other session execs the real shell directly. Remote environments are left untouched.
-
-**Claude Code.** The `PreToolUse` hook rewrites the Bash command into the launcher via `updatedInput`, without a `permissionDecision`, so Claude's and T3 Code's permission flow still applies. Claude Code evaluates permissions against the **rewritten** command, which has three consequences that `t3-plan` handles explicitly:
-
-- **Your permission rules are never weakened.** A rewritten command would no longer match rules such as `deny: ["Bash(curl:*)"]` or `ask: ["Read(./.env)"]`. If any deny/ask rule that can apply to Bash exists — in user, project (including parent directories), local, or managed settings, or in the `--settings`/`--disallowedTools` flags of the running Claude process — the hook does not rewrite and Claude's native behaviour applies (Layer 1 still runs). In `strict` mode the command is refused instead. Settings files that cannot be read count as "rules may exist". `/plan status` explains when this happens.
-- **Read-only utilities are left native.** Commands built only from local utilities that cannot write or run other programs (`ls`, `cat`, `rg`, `grep`, `find` without `-exec`/`-delete`, `git status/log/diff/show`, `sed -n 'N,Mp'`, …) are not rewritten, so Claude keeps auto-approving them in native Plan mode instead of T3 Code showing an approval card for each one. The sandbox would add nothing for them. Everything else — scripts, `make`, test runners, interpreters, binaries — is sandboxed; in native Plan mode those already required approval without the sandbox, so the prompting behaviour is unchanged.
-- **Approval prompts show the launcher.** When Claude asks for approval, the prompt contains `node …/plan-sandbox-exec.mjs --plan-dir … -c '<your command>'`. Under the auto-mode classifier, Claude may ask the model to re-issue the rewritten call once; the hook recognises its own canonical form and does not wrap it twice.
-
-Because the command runs in a child shell, a standalone `cd dir` in one Bash call does not persist to the next one while `/plan` is active; use `cd dir && cmd` or absolute paths.
-
-### Known limitations
-
-- With `T3_PLAN_SANDBOX_NET=allow` (default), network side effects of indirect commands (for example a script that sends an HTTP `POST`) are not blocked; Layer 1 only catches direct ones. Use `deny` for full isolation.
-- The D-Bus session bus stays reachable (tools such as `gh` read credentials from the keyring through it), so a program could still ask a user service to act on its behalf.
-- MCP tools and the providers' own file tools are not shell commands; they are governed by Layer 1's edit rules and the providers' permission systems, not by the sandbox.
-- On macOS (and other non-Linux systems) the Claude hook cannot inspect Claude's command-line flags for permission rules, so it does not rewrite Bash commands there (Layer 1 still applies). OpenCode uses the experimental Seatbelt backend on macOS.
-
-## Installation
-
-Requirements: Node.js >= 20, plus `claude` and/or `opencode`. For the kernel sandbox on Linux: `bubblewrap` (recommended) and/or a C compiler for the Landlock fallback.
+- **Node.js ≥ 20** (cero paquetes de npm: todo corre con módulos nativos).
+- **`claude`** y/o **`opencode`** instalados.
+- **Para el sandbox de kernel en Linux:** [`bubblewrap`](https://github.com/containers/bubblewrap) (`bwrap`, recomendado) y/o un compilador de C (`cc`/`gcc`) para compilar automáticamente el *fallback* de Landlock.
 
 ```bash
-git clone git@github.com:jooseeruu/t3-plan.git ~/Proyectos/t3-plan
-cd ~/Proyectos/t3-plan
+# Instala bubblewrap en Linux (opcional pero muy recomendable)
+sudo dnf install bubblewrap       # Fedora / RHEL
+sudo apt install bubblewrap       # Debian / Ubuntu
+sudo pacman -S bubblewrap         # Arch
+```
+
+### Instalar en 3 comandos
+
+Clona el repositorio en una ruta fija (por ejemplo `~/t3-plan` o `~/.local/share/t3-plan`; el instalador crea enlaces simbólicos hacia ese directorio) y ejecuta `install.sh`:
+
+```bash
+git clone https://github.com/jooseeruu/t3-plan.git ~/t3-plan
+cd ~/t3-plan
 ./scripts/install.sh --all
 ```
 
-Provider-specific installation and dry-run options:
+> [!TIP]
+> ¿Prefieres ver qué tocaría antes de aplicar nada, o instalar solo un proveedor?
+> ```bash
+> ./scripts/install.sh --all --dry-run   # Simula sin tocar nada
+> ./scripts/install.sh --claude          # Solo Claude Code
+> ./scripts/install.sh --opencode        # Solo OpenCode
+> ```
 
-```bash
-./scripts/install.sh --claude     # Install only Claude Code command + hooks
-./scripts/install.sh --opencode   # Install only OpenCode V2 server plugin
-./scripts/install.sh --all --dry-run
-```
+### Comprueba que todo ha quedado fino
 
-Verify installation (includes a live kernel sandbox probe and a live check that the installed Claude hook rewrites Plan-mode commands):
+Lanza el diagnóstico integrado. Hace pruebas reales contra el kernel (intenta escribir desde un script dentro del sandbox, verifica que el directorio del plan sí es escribible y comprueba tanto los hooks de Claude como que OpenCode exponga `/plan`):
 
 ```bash
 ./scripts/doctor.sh
-node scripts/plan-sandbox-exec.mjs --probe   # backend diagnostics only
 ```
 
-Uninstall cleanly:
+Salida típica cuando todo está listo:
+
+```text
+[PASS] Node.js v24.22.3
+
+== Kernel read-only sandbox (Layer 2) ==
+[PASS] Sandbox launcher present: /home/tu-usuario/t3-plan/scripts/plan-sandbox-exec.mjs
+[PASS] Sandbox policy: mode=auto backend=auto net=allow pid=isolate
+[PASS] Kernel sandbox backend available: bwrap
+       - bwrap: ok
+[PASS] Landlock fallback helper ready (kernel ABI 11): /home/tu-usuario/.cache/t3-plan/bin/t3-plan-landlock
+[PASS] Live probe: indirect write through a script blocked by the kernel
+[PASS] Live probe: plan directory stays writable
+[PASS] Live probe: sandbox /tmp is writable and ephemeral
+[PASS] Claude CLI: 2.1.x (Claude Code)
+[PASS] Claude slash command symlink: ~/.claude/commands/plan.md -> ~/t3-plan/claude/commands/plan.md
+[PASS] Claude hook script is executable: ~/t3-plan/claude/hooks/plan-guard.mjs
+[PASS] Claude settings.json is valid JSON
+[PASS] Claude settings.json contains UserPromptSubmit, PreToolUse, and SessionEnd hooks
+[PASS] Existing SessionStart hook preserved in settings.json
+[PASS] Claude hook wraps Plan-mode Bash in the sandbox launcher (passthrough permissions)
+[PASS] OpenCode CLI: opencode v2.x
+[PASS] OpenCode plugin symlink: ~/.config/opencode/plugins/t3-plan.js -> ~/t3-plan/opencode/plugins/t3-plan.js
+[PASS] OpenCode server exposes /plan in command.list
+[PASS] OpenCode shell shim directory writable: ~/.cache/t3-plan/opencode-shells
+[PASS] No recent t3-plan errors in OpenCode log
+
+All checks passed.
+```
+
+Si solo quieres inspeccionar qué backends de sandbox detecta tu equipo:
 
 ```bash
-./scripts/uninstall.sh --all                 # Or --claude / --opencode
-./scripts/uninstall.sh --all --purge-cache   # Also removes session state, the Landlock helper and the OpenCode shims
+node scripts/plan-sandbox-exec.mjs --probe
 ```
 
-## Safety & Non-Interference Guarantees
+```text
+platform: linux
+policy: mode=auto backend=auto net=allow pid=isolate
+selected backend: bwrap
+  bwrap: ok
+landlock helper: ABI 11 (/home/tu-usuario/.cache/t3-plan/bin/t3-plan-landlock)
+masked daemon sockets: (none present)
+```
 
-- **Zero binary patches**: Never modifies T3 Code, Claude Code, or OpenCode binaries, nor `opencode.jsonc` / `cli.json`.
-- **Safe `~/.claude/settings.json` merge**: `scripts/claude-settings.mjs` creates a one-time `settings.json.t3-plan.bak` backup, writes atomically, preserves all existing keys (`env`, `permissions`, `language`, `remoteControlAtStartup`, `SessionStart`, etc.), and cleanly removes only its own entries on uninstall.
-- **Zero interference outside `/plan`**: Sessions that never invoke `/plan` receive an immediate no-op (`{}` in Claude hooks; early return in OpenCode hooks). OpenCode shell spawns are only routed through the shim while a Plan session is active, and the shim execs the real shell directly for every non-Plan session.
-- **No privilege escalation**: the hooks never emit an `allow` decision, never weaken user permission rules, and never make a path writable that was not writable before; the launcher refuses a plan directory that is `/` or contains your home directory.
-- **Read-only enforcement in `/plan`**: file edits outside the plan directory are blocked, obvious mutating commands are rejected by Layer 1, and everything else runs inside the kernel read-only sandbox.
+---
 
-## Testing
+## Comandos disponibles
+
+El mismo conjunto de comandos funciona igual en Claude Code y en OpenCode:
+
+| Comando | Qué hace |
+| :--- | :--- |
+| `/plan` | Activa el modo Plan usando el contexto actual de la conversación. |
+| `/plan <tarea>` | Entra en modo Plan para diseñar `<tarea>` siguiendo el flujo nativo del proveedor. |
+| `/plan status` | Muestra si el modo Plan está activo, el directorio de planes y el estado del sandbox de kernel. |
+| `/plan off` *(o `/plan exit`)* | Sale del modo Plan y espera tus próximas instrucciones sin tocar nada aún. |
+| `/plan off <instrucciones>` *(o `/plan exit <instrucciones>`)* | Sale del modo Plan y ejecuta directamente `<instrucciones>`. |
+
+> [!NOTE]
+> En **Claude Code dentro de T3 Code**, pulsar el botón **Implement Plan** en la tarjeta nativa de plan propuesto (`PLEASE IMPLEMENT THIS PLAN:`) desactiva automáticamente el bloqueo de `/plan` y pasa a implementar sin que tengas que escribir `/plan off`.
+
+---
+
+## Ejemplos de uso real paso a paso
+
+### Flujo real en Claude Code
+
+1. **Arrancas la planificación en tu hilo de T3 Code** (aunque el hilo esté en modo `full-access`):
+   ```text
+   /plan rediseñar la pantalla de ajustes para unificar los estilos de controles y errores
+   ```
+   El hook `UserPromptSubmit` marca la sesión como bloqueada en solo lectura y le indica a Claude que entre en `EnterPlanMode`.
+2. **Exploración sin fricción y sin sorpresas:**
+   - Comandos de solo lectura (`ls`, `grep -n "budget\|Tag =>" ...`, `rg`, `sed -n '40,80p'`, `git log`, `find` sin `-exec`) corren de forma nativa en Claude sin freírte a tarjetas de permiso.
+   - Si Claude intenta editar un fichero del repositorio o lanzar un `rm`, `sed -i` o `git push`, la Capa 1 lo frena en seco.
+   - Si ejecuta un script, `make` o un test runner durante la exploración, la Capa 2 lo mete en el sandbox de kernel en solo lectura: si intenta tocar un fichero del repo, el kernel le devuelve `Read-only file system`.
+3. **¿Quieres revisar cómo está el bloqueo en mitad del hilo?**
+   ```text
+   /plan status
+   ```
+   Claude te devuelve un resumen breve sin tocar ficheros ni cambiar de modo:
+   > Modo Plan **activo** en esta sesión de Claude. Directorio de planes: `~/.claude/plans`. Sandbox de kernel: `mode=auto, backend=bwrap, network=allow, pid=isolate` (backend activo: `bwrap`).
+4. **Refinas el plan en varios turnos** (el bloqueo se mantiene aunque T3 Code reinicie `permissionMode` entre turnos). Claude escribe o actualiza su plan en `~/.claude/plans/<slug>.md` y llama a `ExitPlanMode`, haciendo que T3 Code muestre la tarjeta nativa del plan.
+5. **Cuando te convence**, pulsas **Implement Plan** (o escribes `/plan off empieza por la fase 1`). El bloqueo desaparece al instante y Claude vuelve a trabajar con normalidad.
+
+### Flujo real en OpenCode
+
+1. **Entras en modo Plan desde cualquier hilo** (estés en `build` o en cualquier agente personalizado):
+   ```text
+   /plan evaluar cómo migrar las colas de trabajos sin perder compatibilidad hacia atrás
+   ```
+   El plugin guarda tu agente actual (por ejemplo, `build`), cambia la sesión al agente nativo `plan` de OpenCode y registra esa sesión en el router del sandbox.
+2. **Planificación nativa en el chat, incluso con varios hilos a la vez:**
+   - OpenCode analiza el proyecto y debate el diseño contigo directamente en el chat (solo crea un fichero en `~/.opencode/plan/` si se lo pides).
+   - Incluso si tu hilo está en modo `full-access` o lanza subagentes de investigación, cualquier escritura fuera de `~/.opencode/plan/` queda bloqueada y todos los comandos de shell de esa sesión corren dentro del sandbox de kernel.
+   - Si tienes **otro hilo en `build` abierto al mismo tiempo**, ese otro hilo sigue ejecutando su shell normal sin sandbox y sin interferencias.
+3. **Consultas el estado si quieres comprobar el agente de retorno:**
+   ```text
+   /plan status
+   ```
+   > Modo Plan **activo** (agente actual: `plan`, agente de retorno guardado: `build`, directorio de planes: `~/.opencode/plan`). Sandbox de kernel: `mode=auto, backend=bwrap, network=allow, pid=isolate`; backend activo: `bwrap`.
+4. **Sales y ejecutas en un solo paso:**
+   ```text
+   /plan off implementa el paso 1 y añade tests unitarios
+   ```
+   El plugin te devuelve automáticamente al agente `build`, quita la sesión del sandbox y entrega tus instrucciones.
+
+---
+
+## Defensa en dos capas
+
+Un filtro puramente estático de comandos sirve para frenar un `rm` o un `sed -i`, pero no puede saber qué hace `./scripts/check.sh` o un `make` por debajo. Por eso, mientras `/plan` está activo, los comandos de shell pasan por **dos capas independientes**:
+
+```mermaid
+flowchart TD
+    CMD["Comando de shell durante /plan"] --> L1{"Capa 1: shell-guard.mjs (análisis estático)"}
+    L1 -->|"Mutación directa: rm, sed -i, git push, redirección..."| DENY["Bloqueado al instante con motivo claro"]
+    L1 -->|"Pasa Capa 1"| RO{"¿Utilidad de solo lectura en Claude? (ls, grep, rg, git log, sed -n...)"}
+    RO -->|"Sí (Claude Code)"| NATIVE["Ejecución nativa en Claude (sin tarjetas de permiso extra)"]
+    RO -->|"No (scripts, make, python, tests) o cualquier shell en OpenCode"| L2["Capa 2: plan-sandbox-exec.mjs (sandbox de kernel)"]
+    L2 --> KERNEL["bwrap (Linux) / Landlock (fallback Linux) / Seatbelt (macOS)"]
+    KERNEL --> ISO["FS host solo lectura + /tmp efímero + plan escribible + sockets Docker/Podman bloqueados"]
+    ISO -->|"Intento de escritura indirecta"| EROFS["El kernel devuelve EROFS / EACCES"]
+    ISO -->|"Lectura o escritura en el directorio del plan"| OK["Salida normal del comando"]
+```
+
+1. **Capa 1 — Guardia estática** ([`shared/shell-guard.mjs`](shared/shell-guard.mjs)): rechaza al instante y con un mensaje legible las mutaciones obvias (`rm`, `mv`, `cp`, `sed -i`, redirecciones fuera del directorio del plan, subcomandos mutantes de `git`/`npm`/`pip`/`cargo`/`gh`, escrituras en línea de `python -c`/`node -e`, y acciones remotas como `git push` o `gh pr create` que un sandbox de ficheros por sí solo no para).
+2. **Capa 2 — Sandbox de solo lectura en el kernel** ([`shared/sandbox.mjs`](shared/sandbox.mjs), [`scripts/plan-sandbox-exec.mjs`](scripts/plan-sandbox-exec.mjs)): todo lo demás se ejecuta dentro de un entorno aislado por el propio sistema operativo, de modo que cualquier escritura **indirecta** (scripts, Makefiles, runners de tests, binarios compilados u ofuscaciones) revienta con `EROFS` / `EACCES` sin rozar tu repositorio.
+
+> [!IMPORTANT]
+> **Qué garantiza el sandbox por dentro:**
+> - Todo el sistema de ficheros del host queda en **solo lectura**, incluidos montajes separados (`/home`, `/mnt/*`, `/run/user/$UID`…).
+> - Solo se puede escribir en el directorio de planes del proveedor (`~/.claude/plans` o `~/.opencode/plan`, cuando existe) y en un `/tmp` **efímero** (`TMPDIR=/tmp`) que se destruye al terminar el comando.
+> - El contenido real de `/tmp` del host queda oculto (salvo tu directorio de trabajo si está bajo `/tmp`, reexpuesto en solo lectura, y el directorio del plan).
+> - Los sockets Unix de motores de contenedores (**Docker, Podman, containerd, BuildKit, CRI-O** y cualquier socket en `DOCKER_HOST`/`CONTAINER_HOST`) se enmascaran: un montaje en solo lectura no impide `connect()`, y esos demonios podrían escribir en tu nombre.
+> - Por defecto el comando corre en sus propios namespaces de **PID e IPC** (no ve ni puede enviar señales a procesos del host), en sesión nueva y con `--die-with-parent` para no dejar procesos huérfanos.
+
+---
+
+## Auditoría técnica y configuración
+
+Si quieres ajustar la política de aislamiento, entender exactamente cómo se engancha en cada proveedor o auditar las garantías y limitaciones antes de instalarlo, despliega el bloque que te interese:
+
+<details>
+<summary><strong>Backends del sandbox de kernel y rendimiento medido</strong></summary>
+
+| Backend | Plataforma | Detalles |
+| :--- | :--- | :--- |
+| **bubblewrap** (`bwrap`) | Linux (principal) | Requiere *user namespaces* sin privilegios. Aislamiento completo de montajes, `/tmp` efímero en `tmpfs`, enmascarado de sockets, namespaces de PID/IPC/red y `--die-with-parent`. |
+| **Landlock** (helper en C) | Linux (*fallback*) | [`sandbox/linux/t3-plan-landlock.c`](sandbox/linux/t3-plan-landlock.c), compilado automáticamente por `install.sh` en `~/.cache/t3-plan/bin/t3-plan-landlock` si hay compilador de C. Funciona sin *user namespaces* (p. ej. dentro de contenedores). Usa un `TMPDIR` privado que se borra al acabar y aísla señales en ABI ≥ 6. Limitaciones: no bloquea cambios de metadatos (`chmod`, `utime`) ni puede enmascarar sockets de demonios. |
+| **Seatbelt** (`sandbox-exec`) | macOS | **Experimental — aún sin validar en hardware macOS real.** Deniega `file-write*` salvo el directorio del plan y un `TMPDIR` privado. |
+
+Antes de lanzar el comando, cada backend se comprueba al vuelo con los argumentos reales: si el principal no puede arrancar, cae limpiamente al siguiente en lugar de fallar a mitad de ejecución.
+
+- **Sobrecoste medido** (Linux con `bwrap`): unos **45–50 ms** por comando envuelto en el sandbox (arranque del lanzador en Node.js + sonda previa), imperceptible frente a la latencia del modelo.
+
+</details>
+
+<details>
+<summary><strong>Política y variables de entorno (modo strict, sin red, PIDs…)</strong></summary>
+
+| Variable | Valores *(por defecto primero)* | Qué controla |
+| :--- | :--- | :--- |
+| `T3_PLAN_SANDBOX` | `auto` \| `strict` \| `off` | `auto`: usa el mejor backend disponible y, si ninguno funciona, avisa y mantiene la Capa 1. `strict`: fallo cerrado — rechaza cualquier comando de shell en modo Plan que requiera sandbox si este no puede aplicarse (las utilidades puras de solo lectura nunca lo necesitan). `off`: solo Capa 1. |
+| `T3_PLAN_SANDBOX_BACKEND` | `auto` \| `bwrap` \| `landlock` \| `seatbelt` | Fuerza un backend concreto. |
+| `T3_PLAN_SANDBOX_NET` | `allow` \| `deny` | `deny` corta la red (`bwrap --unshare-net`; Landlock bloquea TCP). Con `allow`, herramientas de consulta como `gh pr view` o `git ls-remote` siguen funcionando mientras la Capa 1 frena las mutaciones directas. |
+| `T3_PLAN_SANDBOX_PID` | `isolate` \| `host` | `host` deja visibles los procesos del equipo (útil si quieres inspeccionar un servidor local con `ps`). |
+
+> [!WARNING]
+> **Fallo cerrado ante erratas:** si pones un valor no reconocido en cualquiera de estas variables, `t3-plan` nunca debilita el aislamiento; cae a la opción más restrictiva (`strict`, `deny`, `isolate`) y te avisa tanto en `/plan status` como en `doctor.sh`.
+
+**Dónde configurarlas:**
+- **Claude Code:** en el bloque `env` de `~/.claude/settings.json` (o exportadas en el entorno desde el que arrancas T3 Code).
+- **OpenCode:** en el entorno del servicio/servidor de OpenCode (reinicia el servicio tras cambiarlas, porque el plugin lee la política al cargarse).
+
+</details>
+
+<details>
+<summary><strong>Integración interna: cómo se engancha en OpenCode y Claude Code</strong></summary>
+
+#### OpenCode (`opencode/plugins/t3-plan.js`)
+El evento `shell.hook("create.before")` de OpenCode no incluye `sessionID` y se dispara antes de inyectar `OPENCODE_SESSION_ID`. Para no romper nada:
+- Solo mientras existe alguna sesión activa en `plan`, el plugin sustituye el shell por un *shim* generado en `~/.cache/t3-plan/opencode-shells/` con el **mismo nombre base** que tu shell real (`bash`, `zsh`…).
+- Gracias a conservar el mismo nombre base, OpenCode construye los argumentos y evalúa sus reglas de permisos con la misma gramática, y el comando que ves en la interfaz de T3 Code ni se toca.
+- En tiempo de ejecución, el *shim* compara `OPENCODE_SESSION_ID` contra las sesiones en modo Plan: esas (y sus subagentes) pasan por el sandbox; cualquier otra sesión hace `exec` directo al shell real. Los entornos remotos se dejan intactos.
+
+#### Claude Code (`claude/hooks/plan-guard.mjs` y `claude/hooks/permission-rules.mjs`)
+El hook `PreToolUse` reescribe el comando de `Bash` hacia el lanzador usando `updatedInput` y **sin emitir `permissionDecision`**, de modo que sigue mandando el flujo de permisos de Claude y T3 Code. Como Claude evalúa las reglas sobre el comando ya reescrito, `t3-plan` resuelve tres puntos clave:
+1. **Tus reglas de permisos nunca se debilitan:** si existe cualquier regla `deny` o `ask` aplicable a `Bash` (en settings de usuario, proyecto o directorios padre, local, gestionados o en los flags `--settings`/`--disallowedTools` del proceso `claude`), el hook no reescribe el comando y deja actuar a Claude de forma nativa (la Capa 1 sigue aplicando; en `strict` se rechaza). Los ficheros de settings ilegibles se tratan de forma conservadora como si pudieran contener reglas, y `/plan status` te avisa cuando ocurre.
+2. **Las utilidades puras de solo lectura se dejan nativas:** un escáner consciente de comillas (`scanAutoReadOnly`) reconoce comandos compuestos únicamente por utilidades locales incapaces de escribir o ejecutar otros programas (`ls`, `cat`, `rg`, `grep` con expresiones regulares entrecomilladas, `find`/`fd` sin `-exec`, `git status/log/diff/show/branch`, `sed -n 'N,Mp'`, redirecciones a `/dev/null` antes de `;` o `|`, etc.) mientras rechaza cualquier expansión entre comillas (`$(...)`, `` `...` ``, `$VAR`) o redirección real. Así Claude sigue auto-aprobándolos en modo Plan sin acribillarte a tarjetas de confirmación, mientras que scripts, `make`, tests o binarios sí pasan al sandbox.
+3. **En las tarjetas de aprobación verás el lanzador:** cuando Claude te pida permiso para un script o herramienta envuelta, verás `node …/plan-sandbox-exec.mjs --plan-dir … -c '<tu comando>'`. El hook reconoce su propia forma canónica para no envolverlo dos veces.
+
+Además, como cada comando envuelto corre en un subshell aislado, un `cd carpeta` suelto en una llamada de `Bash` no persiste a la siguiente durante `/plan`; usa `cd carpeta && comando` o rutas absolutas.
+
+</details>
+
+<details>
+<summary><strong>Garantías de seguridad, no interferencia y limitaciones conocidas</strong></summary>
+
+#### Garantías
+- **Cero parches a binarios:** nunca toca binarios de T3 Code, Claude Code ni OpenCode, ni modifica `opencode.jsonc` / `cli.json`.
+- **Fusión segura en `~/.claude/settings.json`:** [`scripts/claude-settings.mjs`](scripts/claude-settings.mjs) crea una copia de seguridad inicial (`settings.json.t3-plan.bak`), escribe de forma atómica, respeta todas tus claves y hooks previos (`env`, `permissions`, `language`, `SessionStart`…) y al desinstalar elimina solo sus propias entradas.
+- **Cero interferencia fuera de `/plan`:** las sesiones que no activan `/plan` reciben un *no-op* inmediato (`{}` en Claude; retorno temprano en OpenCode).
+- **Sin escalada de privilegios:** los hooks nunca devuelven `allow`, nunca debilitan reglas del usuario y nunca abren permisos de escritura donde antes no los había; el lanzador rechaza directorios de plan que sean `/` o contengan tu `$HOME`.
+
+#### Limitaciones conocidas (sin letra pequeña)
+- Con `T3_PLAN_SANDBOX_NET=allow` (valor por defecto), un script indirecto podría hacer un `POST` HTTP; la Capa 1 solo frena mutaciones de red directas (`git push`, `gh pr create`, `curl -X POST`…). Si quieres aislamiento total de red, pon `T3_PLAN_SANDBOX_NET=deny`.
+- El bus de sesión de D-Bus sigue accesible (herramientas como `gh` lo necesitan para leer credenciales del llavero), así que un programa podría pedirle acciones a un servicio de usuario local.
+- Las herramientas MCP y las herramientas propias de ficheros de cada proveedor no son comandos de shell: se rigen por las reglas de edición de la Capa 1 y los permisos nativos del proveedor, no por el sandbox.
+- En **macOS** (y otros sistemas no Linux), el hook de Claude no puede inspeccionar los flags de línea de comandos del proceso padre para verificar reglas de permisos, por lo que no reescribe comandos `Bash` allí (sí aplica la Capa 1). En OpenCode sobre macOS se usa el backend experimental Seatbelt.
+
+</details>
+
+<details>
+<summary><strong>Batería de pruebas (<code>npm test</code>)</strong></summary>
 
 ```bash
 npm test
 ```
 
-The suite includes live kernel tests (bubblewrap, and a Landlock helper compiled on the fly when a C compiler is available): indirect writes through scripts, Python, Node.js and `make` are blocked, the plan directory stays writable, `/tmp` is ephemeral, daemon sockets are masked, PID/network isolation holds, `SIGTERM` tears down the whole sandboxed process tree, and `strict` mode fails closed.
+Ejecuta **43 pruebas** con el runner nativo de Node (`node --test`), incluyendo pruebas reales contra el kernel (con `bubblewrap` y con el helper de Landlock compilado al vuelo si hay compilador de C):
 
-## License
+- Bloqueo real de escrituras indirectas desde scripts, Python, Node.js y `make`.
+- Escritura permitida en el directorio del plan y `/tmp` efímero limpio tras cada comando.
+- Enmascarado de sockets de contenedores, aislamiento de PIDs y de red (`--net deny`), cierre completo del árbol de procesos con `SIGTERM` y fallo cerrado en modo `strict`.
+- Ciclo completo del hook de Claude (bloqueo multiturno, desbloqueo por tarjeta **Implement Plan**, compuerta de reglas `deny`/`ask`, clasificador de solo lectura consciente de comillas) y router por sesión de OpenCode con sesiones `plan` y `build` simultáneas.
 
-MIT
+</details>
+
+---
+
+## Actualizar y desinstalar
+
+### Actualizar
+
+Como la instalación funciona mediante enlaces simbólicos al directorio donde clonaste el repositorio, actualizar suele ser tan sencillo como hacer `git pull`:
+
+```bash
+cd ~/t3-plan
+git pull
+```
+
+Si una actualización modifica los hooks o el helper en C de Landlock (`sandbox/linux/t3-plan-landlock.c`), vuelve a lanzar el instalador (es totalmente idempotente) y pásale el doctor:
+
+```bash
+./scripts/install.sh --all
+./scripts/doctor.sh
+```
+
+### Desinstalar
+
+Quita enlaces simbólicos y entradas de `t3-plan` en `~/.claude/settings.json` sin tocar el resto de tu configuración:
+
+```bash
+cd ~/t3-plan
+./scripts/uninstall.sh --all                 # O bien --claude / --opencode
+./scripts/uninstall.sh --all --purge-cache   # Borra también estado de sesiones, helper de Landlock y shims de OpenCode
+```
+
+---
+
+## Contribuciones y feedback
+
+Este proyecto toca piezas bastante delicadas hooks internos de Claude Code, el servidor de plugins de OpenCode, análisis de comandos de shell y sandboxing a nivel de kernel, así que seguro que hay detalles técnicos o casos borde que se me pueden estar escapando.
+
+**Estoy totalmente abierto a ayuda, ideas y correcciones.** Si ves algo raro, una forma más limpia de resolver cualquier parte o un hueco que cerrar, me encantará leerte en una *issue* o revisar una *pull request*. Se agradece especialmente cualquier mano con:
+
+- **Casos borde de shell o seguridad:** comandos de solo lectura que sigan disparando tarjetas de permiso sin motivo, o al revés, algún patrón que debería frenarse antes.
+- **Pruebas en macOS real:** el *backend* de Seatbelt está escrito pero todavía no se ha podido validar en un Mac de verdad.
+- **Otros entornos y shells:** configuraciones con `zsh`/`fish`, contenedores sin *user namespaces*, distros con políticas más estrictas o cambios que traigan futuras versiones de T3 Code, Claude Code u OpenCode.
+
+Si te animas a mandar una PR, asegúrate solo de que pasan `npm test` y `./scripts/doctor.sh` en verde.
+
+---
+
+## Licencia
+
+[MIT](LICENSE)
