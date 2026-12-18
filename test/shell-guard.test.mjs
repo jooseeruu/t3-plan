@@ -189,3 +189,94 @@ test("isAutoApprovableReadOnly: conservative read-only subset confined to the wo
   for (const c of ["ls /etc", "cat ~/.bashrc", "cat ../x", "git log -- /other"]) assert.equal(isAutoApprovableReadOnly(c, anyPath), true, c);
   for (const c of ["sort -o out in", "git -C /tmp status", "./x.sh", "ls > out"]) assert.equal(isAutoApprovableReadOnly(c, anyPath), false, c);
 });
+
+test("isAutoApprovableReadOnly: allows quoted regexes, benign redirections before operators, and blocks quoted expansions", async () => {
+  const { isAutoApprovableReadOnly } = await import("../shared/shell-guard.mjs");
+  const opts = { cwd: "/home/u/repo", restrictPaths: false };
+
+  const yes = [
+    // Quoted BRE/ERE regex metacharacters (`\|`, `\.`, `\b`, `\s`, `\"`, `(`, `)`, `{`, `}`, `=>`, literal `$`)
+    'grep -n "budget\\|Budget" src/screens/this_month.rs | head -40',
+    'grep -n "\\.field-error" -A12 styles/components/controls.css | head -40',
+    'grep -n "^test(\\|^test\\.describe\\|^  test(" e2e/tests/02.mjs | head -30',
+    'grep -n "ChevronRight\\|Tag =>\\|Tag," src/ui/icon.rs | head -20',
+    'grep -rn "suggest-row\\|class=\\"suggest\\|\\"suggest" src --include=*.rs | head',
+    'sed -n 40,80p .cargo/mutants.toml | grep -v "^#" | grep -v "^\\s*#"',
+    'grep -n "foo$" src/a.rs',
+    'grep -n "^a$\\|^b$" src/a.rs',
+    'grep -n "foo{1,3}" src/a.rs',
+    'grep -n "!important" styles/a.css',
+    "grep -n '$(foo)' src/a.ts",
+    "echo 'literal `backticks` and $HOME'",
+    'echo "escaped \\$HOME and \\`backticks\\`"',
+    // Benign redirections followed by `;`, `|`, `&&`, `||`, or whitespace
+    'ls src/screens/ && ls src/screens/settings* 2>/dev/null; grep -rln "a\\|b" src | head; ls .plans/*/ 2>/dev/null | head -50',
+    'ls styles* 2> /dev/null | head -20',
+    'ls src/ 2>&1; echo ok',
+    'ls src/ &>/dev/null && echo ok',
+    // Multi-line pure read-only commands
+    'ls src/\ngrep -n "foo\\|bar" src/a.rs',
+    // Safe read-only git subcommands and modern utilities
+    "git branch",
+    "git branch --show-current",
+    "git branch -a",
+    "git stash list",
+    "git remote -v",
+    "git tag -l",
+    "git worktree list",
+    'fd "\\.rs$" src',
+    "printenv PATH",
+    "[ -f README.md ] && cat README.md",
+  ];
+
+  const no = [
+    // Expansions & substitutions inside double quotes must STILL be rejected
+    'echo "$(rm -rf /)"',
+    'echo "`rm -rf /`"',
+    'echo "foo\\\\$(rm -rf /)"',
+    'echo "$\\\n(rm -rf /)"',
+    'echo "$HOME"',
+    'echo "${PATH}"',
+    'echo "$1"',
+    'grep "$PAT" src/a.rs',
+    // Unclosed quotes / trailing escape
+    'grep "foo src/a.rs',
+    "grep 'foo src/a.rs",
+    'echo "foo\\',
+    // Non-/dev/null redirections (including attached to tokens, chained, or arbitrary fds)
+    "ls src/ 2>/dev/null2",
+    "ls src/ >/tmp/out",
+    "ls src/ 2>err.txt",
+    "ls src/ >&err.txt",
+    "ls src/ 2>; echo hi",
+    "echo foo>bar",
+    "echo foo&>bar",
+    "echo foo&>>/tmp/out",
+    'echo "2">out',
+    "ls src/ 2>/dev/null>out",
+    "ls src/ >2>/dev/null",
+    "echo hi >&3",
+    "echo hi 1>&9",
+    // Unquoted dangerous tokens
+    "cat <(ls)",
+    "cat <<EOF\nhi\nEOF",
+    "ls {a,b}",
+    "! grep -q foo bar",
+    // Mutating flags (including attached short-option values)
+    "sort -o/tmp/out README.md",
+    "fd -x rm {} src",
+    "fd -x/bin/sh src",
+    "fd --exec-batch rm src",
+    "printf -v OUT hello",
+    "printf -vOUT hello",
+    "git diff --ext-diff",
+    "git branch new-branch",
+    "git stash pop",
+    "git tag v1.0.0",
+    "git remote add origin x",
+    "git worktree add ../wt",
+  ];
+
+  for (const c of yes) assert.equal(isAutoApprovableReadOnly(c, opts), true, `expected auto-approvable: ${c}`);
+  for (const c of no) assert.equal(isAutoApprovableReadOnly(c, opts), false, `expected NOT auto-approvable: ${JSON.stringify(c)}`);
+});

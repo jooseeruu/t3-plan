@@ -1192,7 +1192,8 @@ const AUTO_READ_ONLY_COMMANDS = new Set([
   "ls", "cat", "head", "tail", "wc", "pwd", "echo", "printf", "true", "false",
   "stat", "file", "du", "df", "tree", "basename", "dirname", "realpath", "readlink",
   "which", "uname", "whoami", "id", "date", "sort", "uniq", "cut", "tr", "nl",
-  "diff", "cmp", "comm", "grep", "egrep", "fgrep", "rg", "find", "jq", "git", "sed",
+  "diff", "cmp", "comm", "grep", "egrep", "fgrep", "rg", "find", "fd", "fdfind",
+  "jq", "git", "sed", "printenv", "test", "[",
 ]);
 
 const AUTO_READ_ONLY_FORBIDDEN_FLAGS = {
@@ -1200,8 +1201,11 @@ const AUTO_READ_ONLY_FORBIDDEN_FLAGS = {
   tree: ["-o"],
   file: ["-C", "--compile"],
   date: ["-s", "--set"],
+  printf: ["-v"],
   rg: ["--pre", "--pre-glob"],
   find: ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"],
+  fd: ["-x", "--exec", "-X", "--exec-batch"],
+  fdfind: ["-x", "--exec", "-X", "--exec-batch"],
 };
 
 const GIT_AUTO_READ_SUBCOMMANDS = new Set([
@@ -1210,7 +1214,7 @@ const GIT_AUTO_READ_SUBCOMMANDS = new Set([
   "count-objects", "annotate", "check-ignore", "check-attr", "version", "whatchanged", "grep",
 ]);
 const GIT_AUTO_GLOBAL_FLAGS = new Set(["--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs"]);
-const GIT_AUTO_FORBIDDEN_FLAGS = ["--output", "-O", "--open-files-in-pager"];
+const GIT_AUTO_FORBIDDEN_FLAGS = ["--output", "-O", "--open-files-in-pager", "--ext-diff"];
 
 function flagName(token) {
   const eq = token.indexOf("=");
@@ -1229,6 +1233,14 @@ function isWorkspacePathLike(value, cwd, readDirs) {
     });
   }
   return true;
+}
+
+function isGitAutoReadOnlySubcommand(sub, subArgs) {
+  if (GIT_AUTO_READ_SUBCOMMANDS.has(sub)) return true;
+  if (sub === "branch" || sub === "tag" || sub === "remote" || sub === "stash" || sub === "worktree") {
+    return checkGit([sub, ...subArgs]) === null;
+  }
+  return false;
 }
 
 function segmentIsAutoReadOnly(tokens, cwd, readDirs) {
@@ -1251,16 +1263,17 @@ function segmentIsAutoReadOnly(tokens, cwd, readDirs) {
       if (!GIT_AUTO_GLOBAL_FLAGS.has(args[i])) return false;
       i += 1;
     }
-    if (!GIT_AUTO_READ_SUBCOMMANDS.has(args[i] ?? "")) return false;
+    const sub = args[i] ?? "";
     rest = args.slice(i + 1);
+    if (!isGitAutoReadOnlySubcommand(sub, rest)) return false;
     forbidden = GIT_AUTO_FORBIDDEN_FLAGS;
   }
 
   const isForbidden = (name) =>
     forbidden.some((f) => {
       if (name === f) return true;
-      // Combined short options, e.g. `sort -uo out` carries -o.
-      return /^-[A-Za-z]$/.test(f) && /^-[A-Za-z]{2,}$/.test(name) && name.slice(1).includes(f[1]);
+      // Combined short options or attached short-option values, e.g. `sort -uo out`, `sort -o/tmp/out`, `fd -x/bin/sh`.
+      return /^-[A-Za-z]$/.test(f) && !name.startsWith("--") && name.length > 2 && name.slice(1).includes(f[1]);
     });
 
   let positionals = 0;
@@ -1279,24 +1292,211 @@ function segmentIsAutoReadOnly(tokens, cwd, readDirs) {
 }
 
 /**
+ * Quote-aware scanner for `isAutoApprovableReadOnly`.
+ *
+ * Returns an array of token lists (one per command segment) when the command
+ * contains only safe shell syntax, or `null` if ANY construct could expand,
+ * substitute, redirect outside `/dev/null`, group, background, or desync
+ * quoting:
+ * - Inside `'...'`: all characters are literal.
+ * - Inside `"..."`: regex escapes (`\|`, `\.`, `\b`, `\s`, `\"`), parens,
+ *   braces, `<`, `>`, and `!` are literal; unescaped backticks and `$`
+ *   followed by an expansion trigger (`[A-Za-z0-9_{(*@#?$!-]`) are rejected.
+ * - Unquoted: only `;`, `&&`, `||`, `|`, `|&`, `\n`, comments, and benign
+ *   redirections (`2>/dev/null`, `1>/dev/null`, `>/dev/null`, `&>/dev/null`,
+ *   `2>&1`, `1>&2`, `>&2`, `>&1`, `2>&-`) are accepted.
+ */
+function scanAutoReadOnly(command) {
+  const segments = [];
+  let tokens = [];
+  let buf = "";
+  let hasToken = false;
+  let tokenHadQuote = false;
+  let pendingDevNull = false;
+  let quote = null;
+
+  const flushToken = () => {
+    if (!hasToken) return true;
+    if (pendingDevNull) {
+      if (buf !== "/dev/null") return false;
+      pendingDevNull = false;
+    } else {
+      tokens.push(buf);
+    }
+    buf = "";
+    hasToken = false;
+    tokenHadQuote = false;
+    return true;
+  };
+
+  const flushSegment = () => {
+    if (!flushToken()) return false;
+    if (pendingDevNull) return false;
+    if (tokens.length > 0) {
+      segments.push(tokens);
+      tokens = [];
+    }
+    return true;
+  };
+
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        buf += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === "\\") {
+        const next = command[i + 1];
+        // Reject trailing backslash or line continuation `\<newline>` (bash removes `\<newline>`
+        // before `$` expansion, so `"$\<newline>(cmd)"` executes `cmd`).
+        if (next === undefined || next === "\n") return null;
+        if (next === "$" || next === "`" || next === '"' || next === "\\") {
+          buf += next;
+        } else {
+          buf += `\\${next}`;
+        }
+        i += 2;
+        continue;
+      }
+      if (ch === "`") return null;
+      if (ch === "$") {
+        const next = command[i + 1];
+        if (next !== undefined && /[A-Za-z0-9_{(*@#?$!-]/.test(next)) {
+          return null;
+        }
+        buf += "$";
+        i += 1;
+        continue;
+      }
+      buf += ch;
+      i += 1;
+      continue;
+    }
+
+    // Unquoted mode
+    if (ch === "\r" || ch === "\\" || ch === "`" || ch === "$" || ch === "(" || ch === ")" || ch === "{" || ch === "}" || ch === "<" || ch === "!") {
+      return null;
+    }
+
+    if (ch === "#" && !hasToken && !pendingDevNull) {
+      const nl = command.indexOf("\n", i);
+      i = nl === -1 ? command.length : nl;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      hasToken = true;
+      tokenHadQuote = true;
+      quote = ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === " " || ch === "\t") {
+      if (!flushToken()) return null;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "\n" || ch === ";") {
+      if (!flushSegment()) return null;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "|") {
+      if (!flushSegment()) return null;
+      i += command[i + 1] === "|" || command[i + 1] === "&" ? 2 : 1;
+      continue;
+    }
+
+    if (ch === "&") {
+      if (command[i + 1] === "&") {
+        if (!flushSegment()) return null;
+        i += 2;
+        continue;
+      }
+      if (command[i + 1] === ">") {
+        if (!flushToken()) return null;
+        if (pendingDevNull) return null;
+        i += command[i + 2] === ">" ? 3 : 2;
+        pendingDevNull = true;
+        continue;
+      }
+      return null;
+    }
+
+    // Unquoted output redirection: allow only standard fd duplications (`2>&1`, `1>&2`, `>&2`, `>&1`, `2>&-`)
+    // or redirections whose target is literally `/dev/null`.
+    if (ch === ">") {
+      if (!pendingDevNull && hasToken && !tokenHadQuote && /^\d+$/.test(buf)) {
+        buf = "";
+        hasToken = false;
+        tokenHadQuote = false;
+      } else {
+        if (!flushToken()) return null;
+      }
+      if (pendingDevNull) return null;
+
+      const next = command[i + 1];
+      if (next === ">" || next === "|") {
+        i += 2;
+        pendingDevNull = true;
+        continue;
+      }
+      if (next === "&") {
+        i += 2;
+        const dupMatch = /^([12]|-)(?=[\s;|&<>\n]|$)/.exec(command.slice(i));
+        if (dupMatch) {
+          i += dupMatch[1].length;
+          continue;
+        }
+        pendingDevNull = true;
+        continue;
+      }
+      i += 1;
+      pendingDevNull = true;
+      continue;
+    }
+
+    hasToken = true;
+    buf += ch;
+    i += 1;
+  }
+
+  if (quote !== null) return null;
+  if (!flushSegment()) return null;
+  return segments;
+}
+
+/**
  * True only for commands that are clearly read-only, local, and confined to the
  * working directory. Conservative by design: `false` just means "let Claude's
  * normal permission flow decide".
  */
 export function isAutoApprovableReadOnly(command, { cwd = process.cwd(), readDirs = [], restrictPaths = true } = {}) {
   if (typeof command !== "string" || !command.trim() || command.length > 4000) return false;
-  // Benign redirections only; everything else that could redirect, expand,
-  // substitute, group, background, or escape is rejected outright.
-  const normalized = command.replace(/(^|\s)(?:[12]?>\/dev\/null|2>&1|1>&2|>&2)(?=\s|$)/g, " ");
-  if (/[`$<>(){}\\\n\r!]/.test(normalized)) return false;
-  if (/(^|[^&])&(?!&)/.test(normalized.replace(/&&/g, "  "))) return false;
 
-  const { segments, substitutions } = scanShell(normalized);
-  if (substitutions.length > 0 || segments.length === 0) return false;
+  const segments = scanAutoReadOnly(command);
+  if (segments === null || segments.length === 0) return false;
+
   const base = typeof cwd === "string" && cwd.trim() ? path.resolve(cwd) : process.cwd();
-  for (const seg of segments) {
-    if (seg.redirections.length > 0) return false;
-    if (!segmentIsAutoReadOnly(seg.tokens, base, restrictPaths ? readDirs : null)) return false;
+  for (const tokens of segments) {
+    if (!segmentIsAutoReadOnly(tokens, base, restrictPaths ? readDirs : null)) return false;
   }
   return true;
 }

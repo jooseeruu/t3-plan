@@ -280,7 +280,16 @@ test("Claude hook Layer 2: wraps plan-mode Bash in the kernel sandbox with passt
 
     // 2b. Read-only utilities (cannot write or run programs) are left to Claude untouched,
     //     so native Plan mode keeps auto-approving them; the hook never emits "allow".
-    for (const readOnly of ["git log --oneline -5 | head -3", "ls -la", "cat /etc/hostname", "rg -n TODO src", "sed -n '10,40p' src/a.ts"]) {
+    for (const readOnly of [
+      "git log --oneline -5 | head -3",
+      "ls -la",
+      "cat /etc/hostname",
+      "rg -n TODO src",
+      "sed -n '10,40p' src/a.ts",
+      'grep -n "budget\\|Budget" src/a.rs | head -40',
+      'ls src/ 2>/dev/null; grep -n "Tag =>\\|\\.field-error" src/a.rs | head -20',
+      'sed -n 40,80p .cargo/mutants.toml | grep -v "^#" | grep -v "^\\s*#"',
+    ]) {
       assert.deepEqual(pre(readOnly, withSandbox()), {}, readOnly);
     }
     for (const other of ["./build.sh", "npm test", "python3 helper.py", "sed -n '1w out' a", "cat a > b"]) {
