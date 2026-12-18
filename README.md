@@ -68,8 +68,8 @@ flowchart LR
 | **Integración** | `~/.claude/commands/plan.md` + hook `plan-guard.mjs` | Plugin de servidor V2 (`~/.config/opencode/plugins/t3-plan.js`) |
 | **Flujo de planificación** | `EnterPlanMode` → exploración en solo lectura → `~/.claude/plans/<slug>.md` → `ExitPlanMode` | Cambia de forma nativa al agente integrado `plan` (`switchAgent`) → conversación en el chat |
 | **Fichero de plan** | Siempre escribe en `~/.claude/plans/*.md` y muestra la tarjeta nativa de T3 Code | Planifica en el chat por defecto; solo escribe en `~/.opencode/plan/*` si se lo pides |
-| **Bloqueo multiturno** | Hooks `PreToolUse` + `UserPromptSubmit` activos **solo** en sesiones con `/plan` | `permission.hook("evaluate")` + `tool.hook("execute.before")` en sesiones `plan` y sus subagentes |
-| **Sandbox de kernel** | `PreToolUse` envuelve los comandos no triviales en el lanzador (sin alterar tus permisos) | `shell.hook("create.before")` redirige por sesión mediante un *shim* sin tocar el texto del comando |
+| **Bloqueo multiturno** | Hooks `UserPromptSubmit` + `PreToolUse` + `PermissionRequest` activos **solo** en sesiones con `/plan` | `permission.hook("evaluate")` + `tool.hook("execute.before")` en sesiones `plan` y sus subagentes |
+| **Sandbox de kernel** | `PreToolUse` envuelve los comandos no triviales en el lanzador; en hilos `full-access`, `PermissionRequest` evita tarjetas redundantes para lo ya aislado | `shell.hook("create.before")` redirige por sesión mediante un *shim* sin tocar el texto del comando |
 | **Cómo salir** | `/plan off [instrucciones]`, `/plan exit [instrucciones]` o el botón **Implement Plan** | `/plan off [instrucciones]` o `/plan exit [instrucciones]` (vuelve a `build` o al agente anterior) |
 
 ---
@@ -191,7 +191,7 @@ El mismo conjunto de comandos funciona igual en Claude Code y en OpenCode:
 2. **Exploración sin fricción y sin sorpresas:**
    - Comandos de solo lectura (`ls`, `grep -n "budget\|Tag =>" ...`, `rg`, `sed -n '40,80p'`, `git log`, `find` sin `-exec`) corren de forma nativa en Claude sin freírte a tarjetas de permiso.
    - Si Claude intenta editar un fichero del repositorio o lanzar un `rm`, `sed -i` o `git push`, la Capa 1 lo frena en seco.
-   - Si ejecuta un script, `make` o un test runner durante la exploración, la Capa 2 lo mete en el sandbox de kernel en solo lectura: si intenta tocar un fichero del repo, el kernel le devuelve `Read-only file system`.
+   - Si ejecuta un script, `python3`, `make` o un test runner durante la exploración, la Capa 2 lo mete en el sandbox de kernel en solo lectura: si intenta tocar un fichero del repo, el kernel le devuelve `Read-only file system`. En hilos `full-access` (sin reglas `deny`/`ask`), tanto estos comandos ya aislados como `WebSearch`/`WebFetch` y lecturas bajo `~/` se aprueban al vuelo sin pedir confirmación.
 3. **¿Quieres revisar cómo está el bloqueo en mitad del hilo?**
    ```text
    /plan status
@@ -286,7 +286,7 @@ Antes de lanzar el comando, cada backend se comprueba al vuelo con los argumento
 | `T3_PLAN_CLAUDE_AUTO_APPROVE` | `auto` \| `off` | `auto`: solo en hilos de Claude lanzados en `full-access` (`--permission-mode=bypassPermissions`), evita tarjetas redundantes en modo Plan para búsquedas web, lecturas y comandos `Bash` ya protegidos por el sandbox de kernel (siempre que no existan reglas `deny`/`ask`). `off`: desactiva este puente y deja que Claude pida confirmación en modo Plan. |
 
 > [!WARNING]
-> **Fallo cerrado ante erratas:** si pones un valor no reconocido en cualquiera de estas variables, `t3-plan` nunca debilita el aislamiento; cae a la opción más restrictiva (`strict`, `deny`, `isolate`) y te avisa tanto en `/plan status` como en `doctor.sh`.
+> **Fallo cerrado ante erratas:** si pones un valor no reconocido en cualquiera de estas variables, `t3-plan` nunca debilita el aislamiento; cae a la opción más restrictiva (`strict`, `deny`, `isolate`, u `off` para la auto-aprobación) y los avisos de política del sandbox aparecen en `/plan status` y `doctor.sh`.
 
 **Dónde configurarlas:**
 - **Claude Code:** en el bloque `env` de `~/.claude/settings.json` (o exportadas en el entorno desde el que arrancas T3 Code).
@@ -367,6 +367,8 @@ Si una actualización modifica los hooks o el helper en C de Landlock (`sandbox/
 ./scripts/doctor.sh
 ```
 
+*(Si han cambiado los hooks en `~/.claude/settings.json`, abre un hilo nuevo o reinicia el proceso de Claude para que los cargue al arrancar.)*
+
 ### Desinstalar
 
 Quita enlaces simbólicos y entradas de `t3-plan` en `~/.claude/settings.json` sin tocar el resto de tu configuración:
@@ -381,7 +383,7 @@ cd ~/t3-plan
 
 ## Contribuciones y feedback
 
-Este proyecto toca piezas bastante delicadas hooks internos de Claude Code, el servidor de plugins de OpenCode, análisis de comandos de shell y sandboxing a nivel de kernel, así que seguro que hay detalles técnicos o casos borde que se me pueden estar escapando.
+Este proyecto toca piezas bastante delicadas (hooks internos de Claude Code, el servidor de plugins de OpenCode, análisis de comandos de shell y sandboxing a nivel de kernel), así que seguro que hay detalles técnicos o casos borde que se me pueden estar escapando.
 
 **Estoy totalmente abierto a ayuda, ideas y correcciones.** Si ves algo raro, una forma más limpia de resolver cualquier parte o un hueco que cerrar, me encantará leerte en una *issue* o revisar una *pull request*. Se agradece especialmente cualquier mano con:
 
